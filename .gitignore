@@ -1,0 +1,5 @@
+/target
+.egg-memory/
+node_modules/
+.DS_Store
+*.jsonl.lock

@@ -1,0 +1,1866 @@
+/**
+ * egg-mind Pi Extension (`egg-mind-pi` v0.6.0)
+ *
+ * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
+ *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`).
+ *  - Divide-and-Conquer via `egg_decompose` + staged contenders (`shared_deps`, `stages`, `combinator`) + non-blocking leaf size advisories.
+ *  - `egg_interfaces`: compact Proven Interface Map (`<= 1500` chars) backed by `.egg-memory/interfaces.json` + `RegisterInterface`.
+ *  - Pruned active-cycle `handles.json` (`_active_plan`, `SupersedePlan`, `CloseChoice`, `CapBranch`, proven leaves/explores) + non-starving `nextStepWithHandles`.
+ *  - Zero-token post-compaction state card (`session_compact` + `before_agent_start`, hard-capped `<= 1500` chars).
+ *  - Compact `egg_verify(reject)` feedback (`<= 120` chars with full spill to `report_path`) + Oracle Feasibility Gate on harness artifacts.
+ *  - Works both standalone (single Pi agent) and integrated with `subzero` v0.2+ (`subzero:turn-settled` event bus).
+ */
+
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  MAX_REJECT_FEEDBACK_CHARS,
+  buildChecksPred,
+  buildGoal,
+  buildPred,
+  buildSizeAdvisory,
+  normalizeTy,
+  parseTermExpr,
+  parseTy,
+  reqStr,
+  stripSpecPrefix,
+  validateAndBuildComposite,
+  validateMetricName,
+} from './lib/dsl.mjs';
+import {
+  clearSidecars,
+  failuresPath,
+  handlesPath,
+  harnessesPath,
+  hasState,
+  interfacesPath,
+  leasesPath,
+  memoryDir,
+  pruneHandles,
+  readActiveSlas,
+  readArtifactMeta,
+  readDefinedSpecs,
+  readJsonFile,
+  readRootIdea,
+  registerHandle,
+  registerHandles,
+  resolveRoot,
+  statePath,
+  trustedChildAgent,
+  trustedChildTaskId,
+  writeJsonFile,
+} from './lib/state.mjs';
+import {
+  buildCompactionStateCard,
+  fail,
+  formatHandlesSection,
+  formatInterfacesSection,
+  nextStepWithHandles,
+  ok,
+  resolveEggBin,
+  resolveLeaseGoal,
+  runEgg,
+} from './lib/runner.mjs';
+
+export {
+  buildChecksPred,
+  buildCompactionStateCard,
+  buildGoal,
+  buildPred,
+  buildSizeAdvisory,
+  formatHandlesSection,
+  formatInterfacesSection,
+  nextStepWithHandles,
+  normalizeTy,
+  parseTermExpr,
+  parseTy,
+  resolveEggBin,
+  validateAndBuildComposite,
+  validateMetricName,
+};
+
+const SETTLE_CHANNEL = 'subzero:turn-settled';
+
+export default function registerEggMemory(pi) {
+  let cwd = process.cwd();
+  let pendingSettle = Promise.resolve();
+  let pendingCompactCard = null;
+
+  pi.on?.('session_start', (_ev, ctx) => {
+    if (ctx?.cwd) cwd = ctx.cwd;
+  });
+
+  pi.on?.('session_compact', async (event, ctx) => {
+    try {
+      if (trustedChildTaskId()) return;
+      const root = resolveRoot(ctx, cwd);
+      if (process.env.EGG_DISABLE_COMPACT_CARD === '1' || !hasState(root)) return;
+      const reason = event?.reason || 'compact';
+      if (!ctx?.isIdle?.() && typeof pi.sendMessage === 'function') {
+        pendingCompactCard = null;
+        const card = await buildCompactionStateCard(root, reason);
+        pi.sendMessage(
+          {
+            customType: 'egg-memory:state-card',
+            content: card,
+            display: false,
+            details: { reason },
+          },
+          { triggerTurn: false, deliverAs: 'steer' }
+        );
+      } else {
+        pendingCompactCard = { reason: event?.reason || 'manual' };
+      }
+    } catch {
+      /* Never disrupt compaction if state card generation fails. */
+    }
+  });
+
+  pi.on?.('before_agent_start', async (_event, ctx) => {
+    try {
+      if (trustedChildTaskId()) return undefined;
+      if (process.env.EGG_DISABLE_COMPACT_CARD === '1') {
+        pendingCompactCard = null;
+        return undefined;
+      }
+      if (!pendingCompactCard) return undefined;
+      const { reason } = pendingCompactCard;
+      pendingCompactCard = null;
+      const root = resolveRoot(ctx, cwd);
+      if (!hasState(root)) return undefined;
+      const card = await buildCompactionStateCard(root, reason);
+      return {
+        message: {
+          customType: 'egg-memory:state-card',
+          content: card,
+          display: false,
+          details: { reason },
+        },
+      };
+    } catch {
+      return undefined;
+    }
+  });
+
+  // Zero-token parent integration with subzero v0.2's `subzero:turn-settled` event bus.
+  // Never subscribes inside a child worker (`SUBZERO_TASK_ID` set), and no-ops if `.egg-memory/state.jsonl` is absent.
+  if (!trustedChildTaskId() && typeof pi.events?.on === 'function') {
+    pi.events.on(SETTLE_CHANNEL, (event) => {
+      pendingSettle = pendingSettle
+        .then(async () => {
+          const root = resolveRoot(undefined, cwd);
+          if (!hasState(root)) return;
+          const workerId = event?.meta?.worker_id || event?.taskId;
+
+          // 1. Append compact settle audit record (worktree branch/commit, usage, failureKind) at 0 model tokens
+          const audit = {
+            ts: new Date().toISOString(),
+            taskId: event?.taskId,
+            turn: event?.turn,
+            agent: event?.agent,
+            status: event?.status,
+            ...(event?.failureKind ? { failureKind: event.failureKind } : {}),
+            ...(event?.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+            ...(event?.workspace ? { workspace: event.workspace } : {}),
+            meta: event?.meta ?? {},
+          };
+          appendFileSync(path.join(memoryDir(root), 'settles.jsonl'), JSON.stringify(audit) + '\n');
+
+          // 2. Smart auto-release + auto-cap bookkeeping (batched atomically; persist sidecars ONLY after runEgg succeeds!)
+          const persistedLeases = readJsonFile(leasesPath(root), {});
+          const leasedGoal = workerId ? persistedLeases[String(workerId)] : undefined;
+
+          const batch = [];
+          if (workerId) {
+            batch.push({ event: 'ReleaseWorker', worker_id: String(workerId) });
+          }
+
+          const failures = readJsonFile(failuresPath(root), {});
+          const fk = String(event?.failureKind || '').toLowerCase();
+          const isTransient = fk === 'timeout' || fk === 'cancelled' || fk === 'aborted';
+          let shouldUpdateFailures = false;
+          if (workerId) {
+            if (event?.status === 'completed') {
+              if (String(workerId) in failures) {
+                delete failures[String(workerId)];
+                shouldUpdateFailures = true;
+              }
+            } else if (event?.status === 'failed' && !isTransient) {
+              const count = (failures[String(workerId)] || 0) + 1;
+              failures[String(workerId)] = count;
+              shouldUpdateFailures = true;
+              const capMode = String(event?.meta?.cap_on_fail || '');
+              const maxFail = capMode === 'always'
+                ? 1
+                : Math.max(1, Number(event?.meta?.max_failures || 2));
+              if ((capMode === 'true' || capMode === 'always') && leasedGoal && count >= maxFail) {
+                batch.push({ event: 'CapBranch', goal: leasedGoal });
+              }
+            }
+          }
+
+          if (batch.length === 1) {
+            await runEgg(root, ['append', JSON.stringify(batch[0])]);
+          } else if (batch.length > 1) {
+            await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+          }
+
+          if (workerId && String(workerId) in persistedLeases) {
+            delete persistedLeases[String(workerId)];
+            writeJsonFile(leasesPath(root), persistedLeases);
+          }
+          if (shouldUpdateFailures) {
+            writeJsonFile(failuresPath(root), failures);
+          }
+        })
+        .catch((err) => {
+          try {
+            const root = resolveRoot(undefined, cwd);
+            if (hasState(root)) {
+              appendFileSync(
+                path.join(memoryDir(root), 'settle-errors.log'),
+                `${new Date().toISOString()} ${err?.message ?? String(err)}\n`
+              );
+            }
+          } catch {
+            /* Never disrupt the parent Pi session if background settle bookkeeping fails. */
+          }
+        });
+    });
+  }
+
+  // Expose an await helper for deterministic unit tests (non-standard property ignored by Pi).
+  pi._flushEggSettles = () => pendingSettle;
+
+  // 1. Initialize goal memory (with optional specs, SLAs, and bootstrap CI harness via atomic append-batch)
+  pi.registerTool({
+    name: 'egg_init',
+    label: 'Init Egglog Memory',
+    description:
+      'Initialize a fresh compact egg-mind algebraic memory (.egg-memory/state.jsonl) for a high-level goal/idea, atomically defining typed specs and SLAs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        root_idea: { type: 'string', description: 'Short identifier for the root goal/idea.' },
+        specs: {
+          type: 'array',
+          description: 'Optional typed specs: [{name, dom, cod}] (use "Unit" or schema names).',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              dom: { type: 'string' },
+              cod: { type: 'string' },
+            },
+            required: ['name', 'dom', 'cod'],
+          },
+        },
+        slas: {
+          type: 'array',
+          description: 'Optional target metric bounds: [{metric, min_lo, max_hi}].',
+          items: {
+            type: 'object',
+            properties: {
+              metric: { type: 'string' },
+              min_lo: { type: 'number' },
+              max_hi: { type: 'number' },
+            },
+            required: ['metric', 'min_lo', 'max_hi'],
+          },
+        },
+      },
+      required: ['root_idea'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const rootIdea = reqStr(args, 'root_idea', 'egg_init');
+        const batch = [
+          {
+            event: 'RegisterArtifact',
+            record: {
+              id: 'ci_harness',
+              author: 'ci_system',
+              content_sha: 'bootstrap_harness',
+              dom: null,
+              cod: null,
+              implements: null,
+              uses: [],
+              perf_metrics: [],
+            },
+          },
+        ];
+        for (let i = 0; i < (args.specs || []).length; i++) {
+          const sp = args.specs[i];
+          const lbl = `egg_init.specs[${i}]`;
+          batch.push({
+            event: 'DefineSpec',
+            name: stripSpecPrefix(reqStr(sp, 'name', lbl), lbl),
+            dom: parseTy(reqStr(sp, 'dom', lbl)),
+            cod: parseTy(reqStr(sp, 'cod', lbl)),
+          });
+        }
+        for (let i = 0; i < (args.slas || []).length; i++) {
+          const sla = args.slas[i];
+          const lbl = `egg_init.slas[${i}]`;
+          const metric = validateMetricName(sla?.metric, lbl);
+          const minLo = Number(sla.min_lo);
+          const maxHi = Number(sla.max_hi);
+          if (!Number.isFinite(minLo) || !Number.isFinite(maxHi)) {
+            throw new Error(`${lbl}: min_lo and max_hi must be finite numbers`);
+          }
+          if (minLo > maxHi) {
+            throw new Error(`${lbl}: min_lo (${minLo}) must be <= max_hi (${maxHi})`);
+          }
+          batch.push({
+            event: 'SetSla',
+            metric,
+            min_lo: minLo,
+            max_hi: maxHi,
+          });
+        }
+        clearSidecars(root);
+        await runEgg(root, ['init', rootIdea]);
+        await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 2. Flat Sequential Workflow Planner
+  pi.registerTool({
+    name: 'egg_plan_workflow',
+    label: 'Plan Sequential Workflow',
+    description:
+      'Attach an ordered sequential workflow (compiled into Then(step1, Then(step2, ...))) to the root HTN task. Prefer this over egg_plan(add_refinement) for Explore -> OpenBestOf -> WantDep / Refine / Gate pipelines. Automatically registers clean string handles for egg_lease.',
+    parameters: {
+      type: 'object',
+      properties: {
+        htn_id: {
+          type: 'string',
+          description: 'HTN task ID to decompose (defaults to root_idea from egg_init if omitted).',
+        },
+        plan_id: { type: 'string', description: 'Unique plan name (default: "plan_1").' },
+        supersedes_plan_id: {
+          type: 'string',
+          description: 'Optional prior plan_id superseded by this plan (atomically batches AddRefinement + SupersedePlan and prunes stale handles).',
+        },
+        support_art: { type: 'string', description: 'Backing artifact ID (default: "ci_harness").' },
+        steps: {
+          type: 'array',
+          description: 'Ordered sequential steps to execute one after another.',
+          items: {
+            type: 'object',
+            properties: {
+              kind: {
+                type: 'string',
+                enum: ['explore', 'parallel_explore', 'best_of', 'refine', 'require', 'want_dep', 'gate'],
+              },
+              topic: { type: 'string', description: 'For explore: topic name (creates handle "explore:<topic>").' },
+              topics: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'For parallel_explore: array of topic names run in parallel via GAnd(Explore(...), ...), creating handles "explore:<topic>" for each.',
+              },
+              choice: { type: 'string', description: 'For best_of: unique choice ID used by egg_add_contender.' },
+              slot: { type: 'string', description: 'For best_of or want_dep: winner slot name (default: "best_<choice>").' },
+              metric: { type: 'string', description: 'For best_of or require: metric name.' },
+              dir: { type: 'string', enum: ['max', 'min'], description: 'For best_of: max or min (default: "max").' },
+              term: { type: 'string', description: 'For refine/require/want_dep: Term DSL like "spec:integrated".' },
+              tag: { type: 'string', description: 'For require: yield tag (optional).' },
+              op: { type: 'string', enum: ['ge', 'lt'], description: 'For require: "ge" or "lt" (default: "ge").' },
+              value: { type: 'number', description: 'For require: threshold number.' },
+              claim: { type: 'string', description: 'For gate: hypothesis claim.' },
+              scope: { type: 'string', description: 'For gate: scope (default: "global").' },
+              min_tier: { type: 'number', description: 'For gate: min evidence tier 1..3 (default: 2).' },
+            },
+            required: ['kind'],
+          },
+        },
+      },
+      required: ['steps'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const htnId = args.htn_id?.trim() || readRootIdea(root);
+        if (!htnId) throw new Error('htn_id is required (or call egg_init first)');
+        if (!Array.isArray(args.steps) || args.steps.length === 0) {
+          throw new Error('steps must be a non-empty array');
+        }
+
+        const builtSteps = [];
+        const newHandles = [];
+        const planId = (args.plan_id && args.plan_id.trim()) || 'plan_1';
+        const supersedesPlanId =
+          args.supersedes_plan_id && args.supersedes_plan_id.trim()
+            ? args.supersedes_plan_id.trim()
+            : undefined;
+        const existingHandles = readJsonFile(handlesPath(root), {});
+        const knownSlots = new Set(existingHandles._slots || []);
+
+        for (let i = 0; i < args.steps.length; i++) {
+          const st = args.steps[i];
+          const lbl = `steps[${i}] (${st?.kind})`;
+          let goal;
+          if (st.kind === 'explore') {
+            const topic = reqStr(st, 'topic', lbl);
+            goal = { Explore: topic };
+            newHandles.push([`explore:${topic}`, { goal, plan_id: planId, topic }]);
+          } else if (st.kind === 'parallel_explore') {
+            if (!Array.isArray(st.topics) || st.topics.length === 0) {
+              throw new Error(`${lbl}: "topics" must be a non-empty array of topic strings`);
+            }
+            const expGoals = st.topics.map((raw, j) => {
+              if (typeof raw !== 'string' || !raw.trim()) {
+                throw new Error(`${lbl}.topics[${j}]: topic must be a non-empty string`);
+              }
+              const t = raw.trim();
+              const g = { Explore: t };
+              newHandles.push([`explore:${t}`, { goal: g, plan_id: planId, topic: t }]);
+              return g;
+            });
+            goal = expGoals.reduceRight((acc, cur) => ({ And: [cur, acc] }));
+          } else if (st.kind === 'best_of') {
+            const choice = reqStr(st, 'choice', lbl);
+            const metric = validateMetricName(st.metric, lbl);
+            const slot = (st.slot && st.slot.trim()) || `best_${choice}`;
+            knownSlots.add(slot);
+            goal = {
+              OpenBestOf: {
+                dir: st.dir === 'min' || st.dir === 'Min' ? 'Min' : 'Max',
+                metric,
+                slot,
+                choice,
+              },
+            };
+          } else if (st.kind === 'refine') {
+            const termStr = reqStr(st, 'term', lbl);
+            goal = { RefineTerm: parseTermExpr(termStr) };
+            newHandles.push([`refine:${termStr}`, { goal, implements: termStr, plan_id: planId }]);
+          } else if (st.kind === 'require') {
+            const termStr = reqStr(st, 'term', lbl);
+            const metric = validateMetricName(st.metric, lbl);
+            const op = (st.op || 'ge').toLowerCase();
+            const val = Number(st.value);
+            if (!Number.isFinite(val)) throw new Error(`${lbl}: value must be a finite number`);
+            const pred = op === 'lt' ? { Lt: [metric, val] } : { Ge: [metric, val] };
+            const tag = (st.tag && st.tag.trim()) || termStr.replace(/[^A-Za-z0-9_]/g, '_');
+            goal = { RequireTerm: { term: parseTermExpr(termStr), tag, pred } };
+            newHandles.push([`require:${tag}`, { goal, implements: termStr, tag, plan_id: planId }]);
+          } else if (st.kind === 'want_dep') {
+            const termStr = reqStr(st, 'term', lbl);
+            const slot = reqStr(st, 'slot', lbl);
+            if (knownSlots.size > 0 && !knownSlots.has(slot)) {
+              const avail = [...knownSlots].map((s) => `"${s}"`).join(', ');
+              throw new Error(
+                `${lbl}: slot "${slot}" does not match any preceding best_of slot (available: ${avail}). Set want_dep.slot to the exact slot bound by best_of.`
+              );
+            }
+            goal = { WantDepTerm: { term: parseTermExpr(termStr), slot } };
+            newHandles.push([`want_dep:${slot}`, { goal, implements: termStr, slot, plan_id: planId }]);
+          } else if (st.kind === 'gate') {
+            const claim = reqStr(st, 'claim', lbl);
+            goal = {
+              Gate: {
+                hyp: { claim, scope: st.scope || 'global' },
+                min_tier: st.min_tier ?? 2,
+              },
+            };
+            newHandles.push([`gate:${claim}`, { goal, plan_id: planId }]);
+          } else {
+            throw new Error(`${lbl}: unknown step kind "${st?.kind}"`);
+          }
+          builtSteps.push(goal);
+        }
+
+        const subgoal = builtSteps.reduceRight((acc, cur) => ({ Then: [cur, acc] }));
+        const addRefEv = {
+          event: 'AddRefinement',
+          htn_id: htnId,
+          plan_id: planId,
+          subgoal,
+          support_art: args.support_art || 'ci_harness',
+        };
+        if (supersedesPlanId) {
+          const batch = [
+            addRefEv,
+            {
+              event: 'SupersedePlan',
+              htn_id: htnId,
+              old_plan_id: supersedesPlanId,
+              new_plan_id: planId,
+            },
+          ];
+          await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+          pruneHandles(root, {
+            type: 'supersede_plan',
+            old_plan_id: supersedesPlanId,
+            new_plan_id: planId,
+          });
+        } else {
+          await runEgg(root, ['append', JSON.stringify(addRefEv)]);
+        }
+        const map = readJsonFile(handlesPath(root), {});
+        map._active_plan = planId;
+        if (knownSlots.size > 0) {
+          map._slots = [...knownSlots];
+        }
+        for (const [h, info] of newHandles) map[h] = info;
+        writeJsonFile(handlesPath(root), map);
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 3. Flat Contender Registration for OpenBestOf (monolithic specs AND Divide-and-Conquer stages + shared_deps)
+  pi.registerTool({
+    name: 'egg_add_contender',
+    label: 'Add OpenBestOf Contender',
+    description:
+      'Add a competing contender to an OpenBestOf choice. Pass `stages` (and optional `shared_deps` / `combinator`) to build a Divide-and-Conquer multi-stage contender atomically (registering `leaf:<stage>` handles for parallel workers + `contender:<choice>:<approach_id>` for integration/scoring). Or omit `stages` to auto-define a single spec (or use an explicit `term`).',
+    parameters: {
+      type: 'object',
+      properties: {
+        choice: { type: 'string', description: 'OpenBestOf choice ID from egg_plan_workflow.' },
+        approach_id: { type: 'string', description: 'Unique short contender name (e.g. "egraph_native").' },
+        term: {
+          type: 'string',
+          description: 'Optional existing Term DSL (e.g. "compose(spec:a, spec:b)"). Mutually exclusive with `stages`. If both omitted, auto-defines spec `<choice>__<approach_id>`.',
+        },
+        dom: { type: 'string', description: 'Input type schema when auto-defining spec (default: "Unit").' },
+        cod: { type: 'string', description: 'Output type schema when auto-defining spec (default: "Artifact").' },
+        combinator: {
+          type: 'string',
+          enum: ['compose', 'and'],
+          description: 'When `stages` is provided: combine stages via typed pipeline ("compose", default) or parallel conjunction ("and").',
+        },
+        shared_deps: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'When `stages` is provided: existing already-defined shared spec names (e.g. ["mock_fleet"]) prepended to the pipeline/conjunction (reused without re-defining so congruence closure fires across contenders).',
+        },
+        stages: {
+          type: 'array',
+          description: 'Optional Divide-and-Conquer leaf specs [{name, dom, cod, brief_chars?, files?, loc_estimate?}] to define and compose atomically for this contender.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              dom: { type: 'string' },
+              cod: { type: 'string' },
+              brief_chars: { type: 'number', description: 'Optional worker brief length estimate (advisory threshold: 4000).' },
+              files: { description: 'Optional file count (number) or list of file paths (advisory threshold: 4).' },
+              loc_estimate: { type: 'number', description: 'Optional LOC estimate (advisory threshold: 400).' },
+            },
+            required: ['name', 'dom', 'cod'],
+          },
+        },
+        sla_checks: {
+          type: 'array',
+          description: 'Required hard predicates this contender must satisfy (e.g. [{metric:"tests_passed", op:"ge", value:1}]).',
+          items: {
+            type: 'object',
+            properties: {
+              metric: { type: 'string' },
+              op: { type: 'string', enum: ['ge', 'lt'] },
+              value: { type: 'number' },
+            },
+            required: ['metric', 'op', 'value'],
+          },
+        },
+        support_art: { type: 'string', description: 'Backing artifact ID (default: "ci_harness").' },
+      },
+      required: ['choice', 'approach_id', 'sla_checks'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const choice = reqStr(args, 'choice', 'egg_add_contender');
+        const approachId = reqStr(args, 'approach_id', 'egg_add_contender');
+        const tag = `${choice}__${approachId}`;
+        const supportArt = args.support_art || 'ci_harness';
+        const pred = buildChecksPred(args.sla_checks, 'egg_add_contender');
+        const handle = `contender:${choice}:${approachId}`;
+
+        const hasStages = Array.isArray(args.stages) && args.stages.length > 0;
+        if (hasStages) {
+          if (args.term && args.term.trim()) {
+            throw new Error('egg_add_contender: provide either "term" or "stages", not both');
+          }
+          const definedSpecs = readDefinedSpecs(root);
+          const built = validateAndBuildComposite({
+            stages: args.stages,
+            sharedDeps: args.shared_deps || [],
+            combinator: args.combinator || 'compose',
+            definedSpecs,
+            ctxLabel: 'egg_add_contender',
+          });
+
+          if (built.allNames.includes(tag)) {
+            throw new Error(
+              `egg_add_contender: outer contender spec "${tag}" cannot duplicate a stage or shared_deps name`
+            );
+          }
+
+          const existingTagSpec = definedSpecs.get(tag);
+          if (
+            existingTagSpec &&
+            (existingTagSpec.dom !== built.effectiveDom || existingTagSpec.cod !== built.effectiveCod)
+          ) {
+            throw new Error(
+              `egg_add_contender: outer contender spec "${tag}" conflicts with existing spec signature "${existingTagSpec.dom} -> ${existingTagSpec.cod}" (got "${built.effectiveDom} -> ${built.effectiveCod}")`
+            );
+          }
+
+          const subgoal = {
+            RequireTerm: {
+              term: { SpecAtom: tag },
+              tag,
+              pred,
+            },
+          };
+
+          const batch = [
+            ...built.stages.map((st) => ({
+              event: 'DefineSpec',
+              name: st.name,
+              dom: parseTy(st.dom),
+              cod: parseTy(st.cod),
+            })),
+            ...(existingTagSpec
+              ? []
+              : [
+                  {
+                    event: 'DefineSpec',
+                    name: tag,
+                    dom: parseTy(built.effectiveDom),
+                    cod: parseTy(built.effectiveCod),
+                  },
+                ]),
+            {
+              event: 'DecomposeSpec',
+              spec_name: tag,
+              body: built.term,
+            },
+            {
+              event: 'WatchTerm',
+              name: tag,
+              term: { SpecAtom: tag },
+            },
+            {
+              event: 'AddCandidate',
+              choice,
+              approach_id: approachId,
+              subgoal,
+              target_tag: tag,
+              support_art: supportArt,
+            },
+          ];
+          await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+
+          // Register contender handle (flat `spec:<tag>`, staged: true) + stage leaf handles
+          const existingMap = readJsonFile(handlesPath(root), {});
+          const activePlan = typeof existingMap._active_plan === 'string' ? existingMap._active_plan : undefined;
+          const overwriteEntries = [
+            [
+              handle,
+              {
+                goal: subgoal,
+                implements: `spec:${tag}`,
+                tag,
+                spec: tag,
+                choice,
+                ...(activePlan ? { plan_id: activePlan } : {}),
+                dom: built.effectiveDom,
+                cod: built.effectiveCod,
+                staged: true,
+              },
+            ],
+            ...built.stages.map((st) => [
+              `leaf:${st.name}`,
+              {
+                goal: { RefineTerm: { SpecAtom: st.name } },
+                implements: `spec:${st.name}`,
+                spec: st.name,
+                choices: [choice],
+                ...(activePlan ? { plan_id: activePlan } : {}),
+                dom: st.dom,
+                cod: st.cod,
+              },
+            ]),
+          ];
+          registerHandles(root, overwriteEntries, { overwrite: true });
+
+          // Register shared_deps leaf handles only if not already present (merging choices/shared flag)
+          if (built.sharedDeps.length > 0) {
+            registerHandles(
+              root,
+              built.sharedDeps.map((dep) => {
+                const sig = definedSpecs.get(dep);
+                return [
+                  `leaf:${dep}`,
+                  {
+                    goal: { RefineTerm: { SpecAtom: dep } },
+                    implements: `spec:${dep}`,
+                    spec: dep,
+                    shared: true,
+                    choices: [choice],
+                    ...(activePlan ? { plan_id: activePlan } : {}),
+                    ...(sig ? { dom: sig.dom, cod: sig.cod } : {}),
+                  },
+                ];
+              }),
+              { overwrite: false }
+            );
+          }
+
+          const advisory = buildSizeAdvisory(
+            args.stages.map((st, idx) => ({
+              label: `leaf:${built.stages[idx]?.name || st?.name || idx}`,
+              brief_chars: st?.brief_chars,
+              files: st?.files,
+              loc_estimate: st?.loc_estimate,
+            }))
+          );
+
+          const leafSummary = [
+            ...built.sharedDeps.map((dep) => {
+              const sig = definedSpecs.get(dep);
+              const tyStr = sig ? `\`${sig.dom} -> ${sig.cod}\`, ` : '';
+              return `  - \`leaf:${dep}\` (shared dep, ${tyStr}implements \`spec:${dep}\`)`;
+            }),
+            ...built.stages.map(
+              (st) => `  - \`leaf:${st.name}\` (\`${st.dom} -> ${st.cod}\`, implements \`spec:${st.name}\`)`
+            ),
+          ];
+          const snap = await nextStepWithHandles(root);
+          const note = [
+            `Registered staged contender \`${handle}\` (\`spec:${tag}\` = \`${built.dsl}\`, type \`${built.effectiveDom} -> ${built.effectiveCod}\`):`,
+            `- Build & prove leaves independently via \`leaf:<stage>\` handles:`,
+            ...leafSummary,
+            `- When ready to integrate, submit the integrated artifact with flat \`implements: "spec:${tag}"\` (never a nested \`compose(...)\` string; \`dom: "${built.effectiveDom}"\`, \`cod: "${built.effectiveCod}"\`), or use \`${handle}\` for integrate/cap only.`,
+            ...(advisory ? ['', advisory] : []),
+            '',
+            snap,
+          ].join('\n');
+          return ok(note);
+        }
+
+        // Standard single-spec or explicit-term path
+        const dom = (args.dom && args.dom.trim()) || 'Unit';
+        const cod = (args.cod && args.cod.trim()) || 'Artifact';
+        let termStr;
+        const batch = [];
+        if (args.term && args.term.trim()) {
+          termStr = args.term.trim();
+        } else {
+          batch.push({
+            event: 'DefineSpec',
+            name: tag,
+            dom: parseTy(dom),
+            cod: parseTy(cod),
+          });
+          termStr = `spec:${tag}`;
+        }
+
+        const subgoal = {
+          RequireTerm: {
+            term: parseTermExpr(termStr),
+            tag,
+            pred,
+          },
+        };
+        batch.push({
+          event: 'AddCandidate',
+          choice,
+          approach_id: approachId,
+          subgoal,
+          target_tag: tag,
+          support_art: supportArt,
+        });
+
+        if (batch.length === 1) {
+          await runEgg(root, ['append', JSON.stringify(batch[0])]);
+        } else {
+          await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+        }
+
+        const existingMap = readJsonFile(handlesPath(root), {});
+        const activePlan = typeof existingMap._active_plan === 'string' ? existingMap._active_plan : undefined;
+        registerHandle(root, handle, {
+          goal: subgoal,
+          implements: termStr,
+          tag,
+          spec: tag,
+          choice,
+          ...(activePlan ? { plan_id: activePlan } : {}),
+          ...(args.term ? {} : { dom, cod }),
+        });
+
+        const snap = await nextStepWithHandles(root);
+        const note = [
+          `Registered contender \`${handle}\`:`,
+          `- Builder submits with \`implements: "${termStr}"\`${args.term ? '' : `, \`dom: "${dom}"\`, \`cod: "${cod}"\``}`,
+          `- Lease via \`egg_lease({ action: "assign", worker_id: "...", target: "${handle}" })\``,
+          '',
+          snap,
+        ].join('\n');
+        return ok(note);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 4. Plan / Structure tool (specs, watched terms, SLAs, supersede_plan, and advanced custom combinators)
+  pi.registerTool({
+    name: 'egg_plan',
+    label: 'Define Spec / Watch / SLA',
+    description:
+      'Define typed specs (`define_spec`), watch composite Terms (`watch`), set SLA targets (`set_sla`), supersede an old plan (`supersede_plan`), or attach advanced custom combinator goals (`add_refinement`, `add_candidate`). For standard Explore -> OpenBestOf -> WantDep workflows, prefer `egg_plan_workflow`, `egg_add_contender`, and `egg_decompose`.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['define_spec', 'watch', 'set_sla', 'add_refinement', 'add_candidate', 'supersede_plan'],
+        },
+        name: { type: 'string', description: 'Spec name or watch name.' },
+        dom: { type: 'string' },
+        cod: { type: 'string' },
+        term: { type: 'string', description: 'Term DSL: spec:x, compose(a, b), and(a, b).' },
+        metric: { type: 'string' },
+        min_lo: { type: 'number' },
+        max_hi: { type: 'number' },
+        htn_id: { type: 'string', description: 'HTN task ID (defaults to root_idea for add_refinement / supersede_plan).' },
+        plan_id: { type: 'string' },
+        old_plan_id: { type: 'string', description: 'For supersede_plan: superseded plan ID.' },
+        new_plan_id: { type: 'string', description: 'For supersede_plan: replacement active plan ID.' },
+        choice: { type: 'string' },
+        approach_id: { type: 'string' },
+        target_tag: { type: 'string' },
+        support_art: { type: 'string', description: 'Backing artifact ID (default: "ci_harness").' },
+        subgoal: {
+          type: 'object',
+          description:
+            'Advanced Goal descriptor: {kind:"explore",topic} | {kind:"refine",term} | {kind:"require",term,tag,pred:{ge|lt:{metric,value}}} | {kind:"want_dep",term,slot} | {kind:"open_best_of",dir:"max"|"min",metric,slot,choice} | {kind:"then",first,second} | {kind:"fallback",primary,backup}.',
+        },
+      },
+      required: ['action'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const sup = args.support_art || 'ci_harness';
+        switch (args.action) {
+          case 'define_spec':
+            await runEgg(root, [
+              'define-spec',
+              reqStr(args, 'name', 'define_spec'),
+              reqStr(args, 'dom', 'define_spec'),
+              reqStr(args, 'cod', 'define_spec'),
+            ]);
+            break;
+          case 'watch':
+            await runEgg(root, [
+              'watch',
+              reqStr(args, 'name', 'watch'),
+              reqStr(args, 'term', 'watch'),
+            ]);
+            break;
+          case 'set_sla': {
+            const metric = validateMetricName(args.metric, 'set_sla');
+            const minLo = Number(args.min_lo);
+            const maxHi = Number(args.max_hi);
+            if (!Number.isFinite(minLo) || !Number.isFinite(maxHi)) {
+              throw new Error('set_sla: min_lo and max_hi must be finite numbers');
+            }
+            if (minLo > maxHi) {
+              throw new Error(`set_sla: min_lo (${minLo}) must be <= max_hi (${maxHi})`);
+            }
+            await runEgg(root, [
+              'set-sla',
+              metric,
+              String(minLo),
+              String(maxHi),
+            ]);
+            break;
+          }
+          case 'add_refinement': {
+            const htnId = args.htn_id?.trim() || readRootIdea(root);
+            if (!htnId) throw new Error('add_refinement requires htn_id');
+            const planId = (args.plan_id && args.plan_id.trim()) || 'plan_1';
+            const built = buildGoal(args.subgoal);
+            await runEgg(root, [
+              'append',
+              JSON.stringify({
+                event: 'AddRefinement',
+                htn_id: htnId,
+                plan_id: planId,
+                subgoal: built,
+                support_art: sup,
+              }),
+            ]);
+            const map = readJsonFile(handlesPath(root), {});
+            map._active_plan = planId;
+            writeJsonFile(handlesPath(root), map);
+            break;
+          }
+          case 'add_candidate': {
+            const choice = reqStr(args, 'choice', 'add_candidate');
+            const approachId = reqStr(args, 'approach_id', 'add_candidate');
+            const built = buildGoal(args.subgoal);
+            const tag = args.target_tag || approachId;
+            await runEgg(root, [
+              'append',
+              JSON.stringify({
+                event: 'AddCandidate',
+                choice,
+                approach_id: approachId,
+                subgoal: built,
+                target_tag: tag,
+                support_art: sup,
+              }),
+            ]);
+            const map = readJsonFile(handlesPath(root), {});
+            const activePlan = typeof map._active_plan === 'string' ? map._active_plan : undefined;
+            registerHandle(root, `contender:${choice}:${approachId}`, {
+              goal: built,
+              tag,
+              choice,
+              ...(activePlan ? { plan_id: activePlan } : {}),
+            });
+            break;
+          }
+          case 'supersede_plan': {
+            const htnId = args.htn_id?.trim() || readRootIdea(root);
+            if (!htnId) throw new Error('supersede_plan requires htn_id (or call egg_init first)');
+            const oldPlanId = reqStr(args, 'old_plan_id', 'supersede_plan');
+            const newPlanId = reqStr(args, 'new_plan_id', 'supersede_plan');
+            await runEgg(root, [
+              'append',
+              JSON.stringify({
+                event: 'SupersedePlan',
+                htn_id: htnId,
+                old_plan_id: oldPlanId,
+                new_plan_id: newPlanId,
+              }),
+            ]);
+            pruneHandles(root, {
+              type: 'supersede_plan',
+              old_plan_id: oldPlanId,
+              new_plan_id: newPlanId,
+            });
+            break;
+          }
+          default:
+            throw new Error(`unknown action ${args.action}`);
+        }
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 5. Submit immutable artifact (stamps trusted SUBZERO_AGENT_NAME when inside a subzero child!)
+  pi.registerTool({
+    name: 'egg_submit',
+    label: 'Submit Artifact',
+    description:
+      'Register an immutable artifact (draft code, harness, model, dataset, or report) with optional typed contract (dom/cod), target Term it implements, provenance uses, explore topic tag, exported interfaces, and measured intensional perf metrics. Inside a subzero child, author is automatically stamped from SUBZERO_AGENT_NAME.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Unique immutable artifact ID.' },
+        author: { type: 'string', description: 'Author/role (auto-overridden by SUBZERO_AGENT_NAME inside subzero children).' },
+        content_sha: { type: 'string', description: 'File path, git SHA, or content hash (defaults to task:<SUBZERO_TASK_ID> in a child).' },
+        kind: {
+          type: 'string',
+          enum: ['impl', 'harness', 'report'],
+          description: 'Optional artifact kind ("impl", "harness", or "report"). Harness artifacts require oracle_verified: true on egg_verify when active SLAs exist.',
+        },
+        dom: { type: 'string', description: 'Optional input type schema.' },
+        cod: { type: 'string', description: 'Optional output type schema.' },
+        implements: {
+          type: 'string',
+          description:
+            'Optional Term DSL (e.g. "spec:my_spec") or registered handle (e.g. "leaf:foo", "contender:choice:approach") this artifact refines.',
+        },
+        spec_name: {
+          type: 'string',
+          description: 'Optional explicit spec name for exported interfaces (defaults to implements spec or artifact id).',
+        },
+        topic: {
+          type: 'string',
+          description: 'Optional Explore topic name — atomically batches TagExploreArtifact so pass_critic auto-closes Explore(topic).',
+        },
+        exports: {
+          type: 'array',
+          description: 'Optional exported interface entries: [{file, symbols (or exports): string[], signature?: string}].',
+          items: {
+            type: 'object',
+            properties: {
+              file: { type: 'string' },
+              symbols: { type: 'array', items: { type: 'string' } },
+              exports: { type: 'array', items: { type: 'string' } },
+              signature: { type: 'string' },
+            },
+            required: ['file'],
+          },
+        },
+        uses: {
+          type: 'array',
+          description: 'Optional provenance edges: [{parent, facet}] (default facet "*").',
+          items: {
+            type: 'object',
+            properties: { parent: { type: 'string' }, facet: { type: 'string' } },
+            required: ['parent'],
+          },
+        },
+        perf_metrics: {
+          type: 'array',
+          description: 'Optional intensional metrics: [{metric, lo, hi}].',
+          items: {
+            type: 'object',
+            properties: { metric: { type: 'string' }, lo: { type: 'number' }, hi: { type: 'number' } },
+            required: ['metric', 'lo', 'hi'],
+          },
+        },
+        brief_chars: { type: 'number', description: 'Optional worker brief length (non-blocking size advisory threshold: 4000).' },
+        files: { description: 'Optional file count (number) or list of file paths (non-blocking size advisory threshold: 4).' },
+        loc_estimate: { type: 'number', description: 'Optional LOC estimate (non-blocking size advisory threshold: 400).' },
+      },
+      required: ['id'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const childAgent = trustedChildAgent();
+        const childTask = trustedChildTaskId();
+        const author = childAgent || args.author;
+        if (!author) throw new Error('author is required outside a subzero child');
+        const contentSha = args.content_sha || (childTask ? `task:${childTask}` : 'unspecified');
+        const id = reqStr(args, 'id', 'egg_submit');
+        let resolvedImplements = null;
+        if (args.implements !== undefined && args.implements !== null) {
+          const rawImpl = String(args.implements).trim();
+          if (rawImpl) {
+            const handles = readJsonFile(handlesPath(root), {});
+            const matched =
+              !rawImpl.startsWith('_') &&
+              Object.prototype.hasOwnProperty.call(handles, rawImpl) &&
+              typeof handles[rawImpl]?.implements === 'string' &&
+              handles[rawImpl].implements.trim()
+                ? handles[rawImpl].implements.trim()
+                : rawImpl;
+            resolvedImplements = parseTermExpr(matched);
+          }
+        }
+        const record = {
+          id,
+          author,
+          content_sha: contentSha,
+          dom: args.dom ? parseTy(args.dom) : null,
+          cod: args.cod ? parseTy(args.cod) : null,
+          implements: resolvedImplements,
+          uses: (args.uses || []).map((u) => [u.parent, u.facet || '*']),
+          perf_metrics: (args.perf_metrics || []).map((m, idx) => [
+            validateMetricName(m?.metric, `egg_submit.perf_metrics[${idx}]`),
+            Number(m.lo),
+            Number(m.hi),
+          ]),
+        };
+
+        const batch = [{ event: 'RegisterArtifact', record }];
+
+        const topic = typeof args.topic === 'string' && args.topic.trim() ? args.topic.trim() : undefined;
+        if (topic) {
+          batch.push({ event: 'TagExploreArtifact', art_id: id, topic });
+        }
+
+        const specNameForInterfaces =
+          typeof args.spec_name === 'string' && args.spec_name.trim()
+            ? stripSpecPrefix(args.spec_name, 'egg_submit.spec_name')
+            : typeof resolvedImplements?.SpecAtom === 'string'
+              ? resolvedImplements.SpecAtom
+              : id;
+
+        const normalizedExports = [];
+        if (Array.isArray(args.exports) && args.exports.length > 0) {
+          for (let i = 0; i < args.exports.length; i++) {
+            const ex = args.exports[i];
+            const lbl = `egg_submit.exports[${i}]`;
+            const file = reqStr(ex, 'file', lbl);
+            const rawSyms = Array.isArray(ex?.symbols)
+              ? ex.symbols
+              : Array.isArray(ex?.exports)
+                ? ex.exports
+                : [];
+            const symbols = rawSyms
+              .map((s) => (typeof s === 'string' ? s.trim() : ''))
+              .filter(Boolean);
+            const signature = typeof ex?.signature === 'string' ? ex.signature.trim() : '';
+            normalizedExports.push({ file, symbols, signature });
+            batch.push({
+              event: 'RegisterInterface',
+              art_id: id,
+              spec_name: specNameForInterfaces,
+              file,
+              exports: symbols,
+              signature,
+            });
+          }
+        }
+
+        if (batch.length === 1) {
+          await runEgg(root, ['append', JSON.stringify(batch[0])]);
+        } else {
+          await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+        }
+
+        if (args.kind === 'harness') {
+          const harnesses = readJsonFile(harnessesPath(root), {});
+          harnesses[id] = {
+            id,
+            author,
+            oracle_verified: false,
+            submitted_at: new Date().toISOString(),
+          };
+          writeJsonFile(harnessesPath(root), harnesses);
+        }
+
+        if (normalizedExports.length > 0) {
+          const interfaces = readJsonFile(interfacesPath(root), {});
+          interfaces[id] = {
+            art_id: id,
+            spec_name: specNameForInterfaces,
+            author,
+            proven: false,
+            entries: normalizedExports,
+          };
+          writeJsonFile(interfacesPath(root), interfaces);
+        }
+
+        const snap = await nextStepWithHandles(root);
+        const banners = [];
+        if (!resolvedImplements && (args.dom || args.cod) && /^- (?:leaves|integrate)\s*:/m.test(snap)) {
+          banners.push(
+            `⚠️ Registered \`${id}\` with implements=null while leaves/integrate are open. If this implements a leaf or contender integration, re-submit or register with implements: "spec:<name>" so RequireTerm/RefineTerm can advance.`
+          );
+        }
+        const advisory = buildSizeAdvisory([
+          {
+            label: id,
+            brief_chars: args.brief_chars,
+            files: args.files,
+            loc_estimate: args.loc_estimate,
+          },
+        ]);
+        if (advisory) banners.push(advisory);
+        return ok(banners.length ? `${banners.join('\n')}\n\n${snap}` : snap);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 6. Verify / Evaluate / Reject artifact (stamps trusted SUBZERO_AGENT_NAME on pass_critic, pass_both & eval_perf!)
+  pi.registerTool({
+    name: 'egg_verify',
+    label: 'Verify or Score Artifact',
+    description:
+      'Record verification checks or independent evaluation metrics: pass_mech (tests passed -> status=1), pass_critic (independent reviewer != author -> closes Explore reports, or pairs with pass_mech for status=2/Proven), pass_both (atomically records BOTH pass_mech + pass_critic in one call when critic ran tests AND audited code — still enforces critic != author), eval_perf (independent metric), or reject. Inside a subzero child, actor is stamped from SUBZERO_AGENT_NAME to prevent self-verification.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['pass_mech', 'pass_critic', 'pass_both', 'eval_perf', 'reject'] },
+        art_id: { type: 'string' },
+        actor: { type: 'string', description: 'Verifier identity (auto-overridden by SUBZERO_AGENT_NAME for pass_critic/pass_both/eval_perf in children).' },
+        harness_art: { type: 'string', description: 'Harness artifact ID (default: "ci_harness").' },
+        metric: { type: 'string', description: 'Short metric identifier (letters, digits, _, ., - only; max 64 chars).' },
+        lo: { type: 'number' },
+        hi: { type: 'number' },
+        notes: { type: 'string', description: 'Optional measurement notes/context (never put prose inside metric).' },
+        target: { type: 'string', description: 'Target Term DSL (for reject).' },
+        feedback: { type: 'string', description: 'Actionable revision feedback (for reject; auto-spilled to report_path if >120 chars).' },
+        report_path: { type: 'string', description: 'Optional file path to spill long (>120 char) rejection feedback.' },
+        oracle_verified: {
+          type: 'boolean',
+          description: 'Required true for harness artifacts when active SetSla bounds exist, attesting all SLA bounds are simultaneously satisfiable.',
+        },
+        oracle_evidence: {
+          type: 'string',
+          description: 'Optional evidence summary proving SLA oracle feasibility for a harness artifact.',
+        },
+      },
+      required: ['action', 'art_id'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const childAgent = trustedChildAgent();
+        const harness = args.harness_art || 'ci_harness';
+        const artId = reqStr(args, 'art_id', 'egg_verify');
+
+        if (args.action === 'pass_both' || args.action === 'pass_critic') {
+          const harnesses = readJsonFile(harnessesPath(root), {});
+          const isHarness = Object.prototype.hasOwnProperty.call(harnesses, artId);
+          if (isHarness && args.oracle_verified !== true) {
+            const activeSlas = readActiveSlas(root);
+            if (activeSlas.size > 0) {
+              throw new Error(
+                `egg_verify: harness artifact "${artId}" cannot pass ${args.action} while active SetSla bounds exist (${[...activeSlas.keys()].join(', ')}) without oracle_verified: true proving all active SetSla bounds are simultaneously satisfiable.`
+              );
+            }
+          }
+
+          const criticActor = childAgent || args.actor || 'critic';
+          const batch = [];
+          if (args.action === 'pass_both') {
+            batch.push({
+              event: 'RecordCheckPass',
+              art_id: artId,
+              kind: 'Mech',
+              actor: childAgent ? `mech:${childAgent}` : (args.actor || 'ci_runner'),
+              harness_art: harness,
+            });
+          }
+          batch.push({
+            event: 'RecordCheckPass',
+            art_id: artId,
+            kind: 'Critic',
+            actor: criticActor,
+            harness_art: harness,
+          });
+          if (args.oracle_verified === true) {
+            batch.push({
+              event: 'RecordEvidence',
+              ev_id: `ev_oracle_${artId.replace(/[^A-Za-z0-9_.-]/g, '_')}_${Date.now()}`,
+              hyp: { claim: `oracle_feasible:${artId}`, scope: 'global' },
+              polarity: 'Supports',
+              tier: 2,
+              art_id: artId,
+              facet: '*',
+            });
+          }
+
+          if (batch.length === 1) {
+            await runEgg(root, ['append', JSON.stringify(batch[0])]);
+          } else {
+            await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+          }
+
+          if (args.oracle_verified === true && isHarness) {
+            harnesses[artId] = {
+              ...harnesses[artId],
+              oracle_verified: true,
+              oracle_evidence: typeof args.oracle_evidence === 'string' ? args.oracle_evidence.trim() : '',
+              verified_at: new Date().toISOString(),
+            };
+            writeJsonFile(harnessesPath(root), harnesses);
+          }
+
+          const meta = readArtifactMeta(root, artId);
+          const independentCritic = !meta.author || meta.author !== criticActor;
+          if (independentCritic) {
+            const fullyProven = args.action === 'pass_both' || meta.hasMech;
+            const provenSpecs = [];
+            if (meta.spec && fullyProven) {
+              provenSpecs.push(meta.spec);
+            }
+            const provenTopics = [...meta.topics];
+            if (provenSpecs.length > 0 || provenTopics.length > 0) {
+              pruneHandles(root, { type: 'proven', specs: provenSpecs, topics: provenTopics });
+            }
+            if (fullyProven) {
+              const interfaces = readJsonFile(interfacesPath(root), {});
+              if (interfaces[artId] && interfaces[artId].proven !== true) {
+                interfaces[artId].proven = true;
+                writeJsonFile(interfacesPath(root), interfaces);
+              }
+            }
+          }
+
+          return ok(await nextStepWithHandles(root));
+        }
+
+        let ev;
+        if (args.action === 'pass_mech') {
+          ev = {
+            event: 'RecordCheckPass',
+            art_id: artId,
+            kind: 'Mech',
+            actor: args.actor || (childAgent ? `mech:${childAgent}` : 'ci_runner'),
+            harness_art: harness,
+          };
+        } else if (args.action === 'eval_perf') {
+          const metric = validateMetricName(args.metric, 'eval_perf');
+          const lo = Number(args.lo);
+          const hi = Number(args.hi);
+          if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+            throw new Error('eval_perf: lo and hi must be finite numbers');
+          }
+          ev = {
+            event: 'RecordEvalPerf',
+            art_id: artId,
+            metric,
+            lo,
+            hi,
+            actor: childAgent || args.actor || 'critic',
+            harness_art: harness,
+          };
+        } else if (args.action === 'reject') {
+          const rawFeedback = String(args.feedback || 'needs revision');
+          const norm = rawFeedback.replace(/\s+/g, ' ').trim() || 'needs revision';
+          let compactFeedback = norm;
+          if (norm.length > MAX_REJECT_FEEDBACK_CHARS) {
+            const safeArtId = artId.replace(/[^A-Za-z0-9_.-]/g, '_');
+            const reportRef =
+              typeof args.report_path === 'string' && args.report_path.trim()
+                ? args.report_path.trim()
+                : `.egg-memory/rejections/${safeArtId}.md`;
+            const diskPath = path.isAbsolute(reportRef) ? reportRef : path.join(root, reportRef);
+            mkdirSync(path.dirname(diskPath), { recursive: true });
+            writeFileSync(diskPath, `# Rejection: ${artId}\n\n${rawFeedback}\n`, 'utf8');
+            const suffix = ` [${reportRef}]`;
+            const maxSummary = MAX_REJECT_FEEDBACK_CHARS - suffix.length;
+            if (maxSummary >= 10) {
+              compactFeedback = norm.slice(0, maxSummary - 1).trimEnd() + '…' + suffix;
+            } else {
+              compactFeedback = `${norm.slice(0, 16)}…${suffix}`.slice(0, MAX_REJECT_FEEDBACK_CHARS);
+            }
+          }
+          ev = {
+            event: 'RejectReview',
+            art_id: artId,
+            target: parseTermExpr(reqStr(args, 'target', 'reject')),
+            feedback: compactFeedback,
+          };
+        } else {
+          throw new Error(`unknown verify action ${args.action}`);
+        }
+        await runEgg(root, ['append', JSON.stringify(ev)]);
+        if (args.action === 'pass_mech') {
+          const meta = readArtifactMeta(root, artId);
+          if (meta.hasIndependentCritic) {
+            if (meta.spec) {
+              pruneHandles(root, { type: 'proven', specs: [meta.spec], topics: [] });
+            }
+            const interfaces = readJsonFile(interfacesPath(root), {});
+            if (interfaces[artId] && interfaces[artId].proven !== true) {
+              interfaces[artId].proven = true;
+              writeJsonFile(interfacesPath(root), interfaces);
+            }
+          }
+        }
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 7. Epistemic observations, commutation falsification, evidence, and flaws/taint
+  pi.registerTool({
+    name: 'egg_observe',
+    label: 'Record Observation or Flaw',
+    description:
+      'Update epistemic memory: observe_ext (extensional output interval on a Term), assume_commute / drop_commute, record_evidence (supports/refutes a ScopedHyp), flag_flaw (facet taint), supersede (breaking or non-breaking revision), or retract (retract an artifact and clean sidecar entries).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['observe_ext', 'assume_commute', 'drop_commute', 'record_evidence', 'flag_flaw', 'supersede', 'retract'],
+        },
+        term: { type: 'string' },
+        term_a: { type: 'string' },
+        term_b: { type: 'string' },
+        metric: { type: 'string' },
+        lo: { type: 'number' },
+        hi: { type: 'number' },
+        ev_id: { type: 'string' },
+        claim: { type: 'string' },
+        scope: { type: 'string' },
+        polarity: { type: 'string', enum: ['supports', 'refutes'] },
+        tier: { type: 'number', description: '1=Exploratory, 2=Verified, 3=Replicated' },
+        art_id: { type: 'string' },
+        old_art: { type: 'string' },
+        new_art: { type: 'string' },
+        breaking: { type: 'boolean' },
+        facet: { type: 'string', description: 'Facet name or "*" (default "*").' },
+        reason: { type: 'string' },
+      },
+      required: ['action'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        let ev;
+        switch (args.action) {
+          case 'observe_ext':
+            ev = {
+              event: 'ObserveExtInterval',
+              term: parseTermExpr(args.term),
+              metric: validateMetricName(args.metric, 'observe_ext'),
+              lo: Number(args.lo),
+              hi: Number(args.hi),
+            };
+            break;
+          case 'assume_commute':
+            ev = { event: 'AssumeCommute', a: parseTermExpr(args.term_a), b: parseTermExpr(args.term_b) };
+            break;
+          case 'drop_commute':
+            ev = { event: 'DropCommute', a: parseTermExpr(args.term_a), b: parseTermExpr(args.term_b) };
+            break;
+          case 'record_evidence':
+            ev = {
+              event: 'RecordEvidence',
+              ev_id: args.ev_id || `ev_${Date.now()}`,
+              hyp: { claim: reqStr(args, 'claim', 'record_evidence'), scope: args.scope || 'global' },
+              polarity: args.polarity === 'refutes' ? 'Refutes' : 'Supports',
+              tier: Number(args.tier ?? 2),
+              art_id: reqStr(args, 'art_id', 'record_evidence'),
+              facet: args.facet || '*',
+            };
+            break;
+          case 'flag_flaw':
+            ev = { event: 'FlagFlaw', art_id: reqStr(args, 'art_id', 'flag_flaw'), facet: args.facet || '*', reason: args.reason || 'flawed' };
+            break;
+          case 'supersede':
+            ev = { event: 'SupersedeArtifact', old_art: reqStr(args, 'old_art', 'supersede'), new_art: reqStr(args, 'new_art', 'supersede'), breaking: Boolean(args.breaking) };
+            break;
+          case 'retract': {
+            const artId = reqStr(args, 'art_id', 'retract');
+            ev = {
+              event: 'RetractArtifact',
+              art_id: artId,
+              reason: (args.reason && args.reason.trim()) || 'retracted',
+            };
+            break;
+          }
+          default:
+            throw new Error(`unknown observe action ${args.action}`);
+        }
+        await runEgg(root, ['append', JSON.stringify(ev)]);
+        if (args.action === 'retract') {
+          const artId = ev.art_id;
+          const interfaces = readJsonFile(interfacesPath(root), {});
+          if (artId in interfaces) {
+            delete interfaces[artId];
+            writeJsonFile(interfacesPath(root), interfaces);
+          }
+          const harnesses = readJsonFile(harnessesPath(root), {});
+          if (artId in harnesses) {
+            delete harnesses[artId];
+            writeJsonFile(harnessesPath(root), harnesses);
+          }
+        } else if (args.action === 'flag_flaw' && ev.facet === '*') {
+          const artId = ev.art_id;
+          const interfaces = readJsonFile(interfacesPath(root), {});
+          if (artId in interfaces) {
+            delete interfaces[artId];
+            writeJsonFile(interfacesPath(root), interfaces);
+          }
+          const harnesses = readJsonFile(harnessesPath(root), {});
+          if (artId in harnesses && harnesses[artId]?.oracle_verified) {
+            harnesses[artId] = { ...harnesses[artId], oracle_verified: false };
+            writeJsonFile(harnessesPath(root), harnesses);
+          }
+        } else if (args.action === 'supersede') {
+          const oldArt = ev.old_art;
+          const interfaces = readJsonFile(interfacesPath(root), {});
+          if (oldArt in interfaces) {
+            delete interfaces[oldArt];
+            writeJsonFile(interfacesPath(root), interfaces);
+          }
+        }
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 8. Worker Leases (accepts flat string target handles including `leaf:<name>` OR legacy goal object!)
+  pi.registerTool({
+    name: 'egg_lease',
+    label: 'Lease or Release Worker Goal',
+    description:
+      'Claim or release a canonical e-class lease on a Goal for a subzero worker. Pass `target` using a short handle shown under "Lease Handles" (e.g. "leaf:<spec>", "explore:<topic>", "contender:<choice>:<approach>", "want_dep:<slot>"). Pass the same `worker_id` in `subagent({ meta: { worker_id, cap_on_fail: "true" } })` so `subzero:turn-settled` auto-releases the lease at 0 tokens.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['assign', 'release'] },
+        worker_id: { type: 'string', description: 'Worker/lease ID matching subagent meta.worker_id.' },
+        target: {
+          type: 'string',
+          description: 'Lease handle string (e.g. "leaf:mock_fleet", "explore:designs", "contender:best_arch:egraph", "refine:spec:foo"). Preferred over `goal`.',
+        },
+        goal: {
+          type: 'object',
+          description: 'Optional legacy goal descriptor object if not using `target`.',
+        },
+      },
+      required: ['action', 'worker_id'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const workerId = reqStr(args, 'worker_id', 'egg_lease');
+        const persistedLeases = readJsonFile(leasesPath(root), {});
+        if (args.action === 'assign') {
+          const built = resolveLeaseGoal(root, args.target, args.goal);
+          await runEgg(root, [
+            'append',
+            JSON.stringify({ event: 'AssignWorker', worker_id: workerId, goal: built }),
+          ]);
+          persistedLeases[workerId] = built;
+          writeJsonFile(leasesPath(root), persistedLeases);
+        } else if (args.action === 'release') {
+          await runEgg(root, [
+            'append',
+            JSON.stringify({ event: 'ReleaseWorker', worker_id: workerId }),
+          ]);
+          delete persistedLeases[workerId];
+          writeJsonFile(leasesPath(root), persistedLeases);
+        } else {
+          throw new Error(`unknown lease action ${args.action}`);
+        }
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 9. Close / Complete lifecycle transitions
+  pi.registerTool({
+    name: 'egg_close',
+    label: 'Close Choice / Explore / HTN / Branch',
+    description:
+      'Mark an Explore topic done (then have critic pass_critic on report_art to close Explore), close an OpenBestOf choice to select its winner, close an HTN node, or explicitly cap/uncap a branch using its lease handle (`target`).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['explore_done', 'close_choice', 'close_htn', 'cap_branch', 'uncap_branch'] },
+        topic: { type: 'string' },
+        report_art: { type: 'string' },
+        choice: { type: 'string' },
+        htn_id: { type: 'string' },
+        target: { type: 'string', description: 'Lease handle string for cap_branch / uncap_branch.' },
+      },
+      required: ['action'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        let ev;
+        if (args.action === 'explore_done') {
+          ev = {
+            event: 'RecordExploreDone',
+            topic: reqStr(args, 'topic', 'explore_done'),
+            report_art: reqStr(args, 'report_art', 'explore_done'),
+          };
+        } else if (args.action === 'close_choice') {
+          ev = { event: 'CloseChoice', choice: reqStr(args, 'choice', 'close_choice') };
+        } else if (args.action === 'close_htn') {
+          ev = { event: 'CloseHtn', htn_id: reqStr(args, 'htn_id', 'close_htn') };
+        } else if (args.action === 'cap_branch') {
+          ev = { event: 'CapBranch', goal: resolveLeaseGoal(root, args.target, undefined) };
+        } else if (args.action === 'uncap_branch') {
+          ev = { event: 'UncapBranch', goal: resolveLeaseGoal(root, args.target, undefined) };
+        } else {
+          throw new Error(`unknown close action ${args.action}`);
+        }
+        await runEgg(root, ['append', JSON.stringify(ev)]);
+        if (args.action === 'close_choice') {
+          pruneHandles(root, { type: 'close_choice', choice: ev.choice });
+        } else if (args.action === 'cap_branch') {
+          pruneHandles(root, { type: 'cap_branch', target: args.target });
+        } else if (args.action === 'uncap_branch') {
+          pruneHandles(root, { type: 'uncap_branch', target: args.target });
+        }
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 10. Compact State / Context Compression Readout
+  pi.registerTool({
+    name: 'egg_next_step',
+    label: 'Egglog Next Step',
+    description:
+      'Saturate the egg-mind e-graph and return a compact (~15-line) Galois-sound canonical snapshot of proven plans, unsolved frontier leaves & specs, lease handles, SLAs, orphans, and contradictions. Safe to call after /clear or in a fresh session.',
+    parameters: { type: 'object', properties: {} },
+    async execute(_id, _args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        return ok(await nextStepWithHandles(root));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 11. Divide-and-Conquer Spec Decomposition (splits any coarse atomic spec into typed leaf stages!)
+  pi.registerTool({
+    name: 'egg_decompose',
+    label: 'Decompose Spec into Leaf Stages',
+    description:
+      'Split any coarse atomic spec (`spec:<spec_name>`) into a typed pipeline (`compose`, default) or parallel conjunction (`and`) of small leaf specs, preserving dom/cod compatibility. Atomically defines leaf specs, emits DecomposeSpec, watches the decomposed spec, and registers per-leaf lease handles `leaf:<stage_name>` so workers can independently lease, implement, and verify each leaf.',
+    parameters: {
+      type: 'object',
+      properties: {
+        spec_name: {
+          type: 'string',
+          description: 'Existing atomic spec name to split (accepts "foo" or "spec:foo").',
+        },
+        combinator: {
+          type: 'string',
+          enum: ['compose', 'and'],
+          description: 'Combinator joining the stages: "compose" (default typed pipeline) or "and" (parallel conjunction).',
+        },
+        shared_deps: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional existing already-defined shared spec names (e.g. ["mock_fleet"], strips optional "spec:") prepended to the pipeline/conjunction without re-defining so congruence closure fires across contenders.',
+        },
+        stages: {
+          type: 'array',
+          description: 'Required non-empty array of new leaf specs [{name, dom, cod, brief_chars?, files?, loc_estimate?}] to define and combine.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              dom: { type: 'string' },
+              cod: { type: 'string' },
+              brief_chars: { type: 'number', description: 'Optional worker brief length estimate (advisory threshold: 4000).' },
+              files: { description: 'Optional file count (number) or list of file paths (advisory threshold: 4).' },
+              loc_estimate: { type: 'number', description: 'Optional LOC estimate (advisory threshold: 400).' },
+            },
+            required: ['name', 'dom', 'cod'],
+          },
+        },
+        watch_name: {
+          type: 'string',
+          description: 'Optional watch alias for the decomposed spec (defaults to `spec_name`).',
+        },
+      },
+      required: ['spec_name', 'stages'],
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        const specName = stripSpecPrefix(reqStr(args, 'spec_name', 'egg_decompose'), 'egg_decompose.spec_name');
+        const watchName = (args.watch_name && args.watch_name.trim()) || specName;
+        const definedSpecs = readDefinedSpecs(root);
+
+        if (!definedSpecs.has(specName)) {
+          throw new Error(
+            `egg_decompose: spec "${specName}" is not defined in state.jsonl (define it first via egg_init, egg_plan, or egg_add_contender)`
+          );
+        }
+
+        const built = validateAndBuildComposite({
+          stages: args.stages,
+          sharedDeps: args.shared_deps || [],
+          combinator: args.combinator || 'compose',
+          definedSpecs,
+          ctxLabel: 'egg_decompose',
+        });
+
+        if (built.allNames.length < 2) {
+          throw new Error(
+            'egg_decompose: decomposition requires at least 2 combined specs (shared_deps + stages >= 2); cannot alias a spec 1-to-1'
+          );
+        }
+
+        if (built.allNames.includes(specName)) {
+          throw new Error(
+            `egg_decompose: self-recursive decomposition — "${specName}" cannot appear in its own stages/shared_deps`
+          );
+        }
+
+        const targetSig = definedSpecs.get(specName);
+        if (targetSig.dom !== built.effectiveDom || targetSig.cod !== built.effectiveCod) {
+          throw new Error(
+            `egg_decompose: signature mismatch for "${specName}" — existing spec is "${targetSig.dom} -> ${targetSig.cod}", but ${built.combinator} decomposition yields "${built.effectiveDom} -> ${built.effectiveCod}"`
+          );
+        }
+
+        const batch = [
+          ...built.stages.map((st) => ({
+            event: 'DefineSpec',
+            name: st.name,
+            dom: parseTy(st.dom),
+            cod: parseTy(st.cod),
+          })),
+          {
+            event: 'DecomposeSpec',
+            spec_name: specName,
+            body: built.term,
+          },
+          {
+            event: 'WatchTerm',
+            name: watchName,
+            term: { SpecAtom: specName },
+          },
+        ];
+        await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+
+        const existingMap = readJsonFile(handlesPath(root), {});
+        const activePlan = typeof existingMap._active_plan === 'string' ? existingMap._active_plan : undefined;
+        let ownerChoice;
+        for (const [k, v] of Object.entries(existingMap)) {
+          if (k.startsWith('contender:') && v && (v.tag === specName || v.spec === specName || v.implements === `spec:${specName}`)) {
+            ownerChoice = v.choice;
+            break;
+          }
+        }
+
+        registerHandles(
+          root,
+          built.stages.map((st) => [
+            `leaf:${st.name}`,
+            {
+              goal: { RefineTerm: { SpecAtom: st.name } },
+              implements: `spec:${st.name}`,
+              spec: st.name,
+              parent_spec: specName,
+              ...(ownerChoice ? { choices: [ownerChoice] } : {}),
+              ...(activePlan ? { plan_id: activePlan } : {}),
+              dom: st.dom,
+              cod: st.cod,
+            },
+          ]),
+          { overwrite: true }
+        );
+
+        if (built.sharedDeps.length > 0) {
+          registerHandles(
+            root,
+            built.sharedDeps.map((dep) => {
+              const sig = definedSpecs.get(dep);
+              return [
+                `leaf:${dep}`,
+                {
+                  goal: { RefineTerm: { SpecAtom: dep } },
+                  implements: `spec:${dep}`,
+                  spec: dep,
+                  shared: true,
+                  ...(ownerChoice ? { choices: [ownerChoice] } : {}),
+                  ...(activePlan ? { plan_id: activePlan } : {}),
+                  ...(sig ? { dom: sig.dom, cod: sig.cod } : {}),
+                },
+              ];
+            }),
+            { overwrite: false }
+          );
+        }
+
+        const advisory = buildSizeAdvisory(
+          args.stages.map((st, idx) => ({
+            label: `leaf:${built.stages[idx]?.name || st?.name || idx}`,
+            brief_chars: st?.brief_chars,
+            files: st?.files,
+            loc_estimate: st?.loc_estimate,
+          }))
+        );
+
+        const leafLines = [
+          ...built.sharedDeps.map((dep) => {
+            const sig = definedSpecs.get(dep);
+            const tyStr = sig ? `\`${sig.dom} -> ${sig.cod}\`, ` : '';
+            return `- \`leaf:${dep}\` (shared dep, ${tyStr}implements \`spec:${dep}\`)`;
+          }),
+          ...built.stages.map(
+            (st) => `- \`leaf:${st.name}\` (\`${st.dom} -> ${st.cod}\`, implements \`spec:${st.name}\`)`
+          ),
+        ];
+        const snap = await nextStepWithHandles(root);
+        const note = [
+          `Decomposed \`spec:${specName}\` = \`${built.dsl}\` (watched as \`${watchName}\`):`,
+          ...leafLines,
+          ...(advisory ? ['', advisory] : []),
+          '',
+          snap,
+        ].join('\n');
+        return ok(note);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // 12. Query Proven Interface Map (<= 1500 chars)
+  pi.registerTool({
+    name: 'egg_interfaces',
+    label: 'Query Proven Interfaces',
+    description:
+      'Return compact Proven Interface Map cards (<= 1500 chars) of verified exported files, symbols, and signatures registered via egg_submit({exports}). Optionally filter by spec or include unproven drafts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        spec: {
+          type: 'string',
+          description: 'Optional spec name filter (accepts "foo" or "spec:foo").',
+        },
+        include_unproven: {
+          type: 'boolean',
+          description: 'Include unproven draft interfaces alongside proven ones (default: false).',
+        },
+      },
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        return ok(
+          formatInterfacesSection(root, {
+            spec: args?.spec,
+            includeUnproven: Boolean(args?.include_unproven),
+            maxChars: 1500,
+          })
+        );
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // Slash command `/egg` for zero-token user inspection & reset
+  pi.registerCommand?.('egg', {
+    description: 'Inspect or initialize egg-mind memory: /egg [status | init <idea> | reset]',
+    async handler(rawArgs, ctx) {
+      const root = resolveRoot(ctx, cwd);
+      const parts = (rawArgs || '').trim().split(/\s+/).filter(Boolean);
+      const sub = parts[0] || 'status';
+      const notify = (msg) => (ctx?.hasUI ? ctx.ui.notify(msg) : console.log(msg));
+      try {
+        if (sub === 'init') {
+          const idea = parts[1] || 'project_goal';
+          clearSidecars(root);
+          await runEgg(root, ['init', idea]);
+          notify(`egg-mind initialized (${idea})`);
+        } else if (sub === 'reset') {
+          const p = statePath(root);
+          if (existsSync(p)) unlinkSync(p);
+          clearSidecars(root);
+          notify('egg-mind cleared (.egg-memory/state.jsonl removed)');
+        } else {
+          notify(await nextStepWithHandles(root));
+        }
+      } catch (err) {
+        notify(`egg-memory error: ${err?.message ?? String(err)}`);
+      }
+    },
+  });
+}

@@ -1,0 +1,1435 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import registerEggMemory, {
+  buildGoal,
+  parseTermExpr,
+  parseTy,
+  resolveEggBin,
+  validateMetricName,
+} from './index.mjs';
+
+const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function makeMockPi() {
+  const tools = new Map();
+  const commands = new Map();
+  const events = new EventEmitter();
+  const sentMessages = [];
+  const pi = {
+    events,
+    _handlers: new Map(),
+    _sentMessages: sentMessages,
+    on(name, fn) { this._handlers.set(name, fn); },
+    sendMessage(msg, opts) { sentMessages.push({ msg, opts }); },
+    registerTool(t) { tools.set(t.name, t); },
+    registerCommand(name, c) { commands.set(name, c); },
+  };
+  registerEggMemory(pi);
+  return { pi, tools, commands, events, sentMessages };
+}
+
+async function call(tools, ctx, name, args = {}) {
+  const res = await tools.get(name).execute('id', args, undefined, undefined, ctx);
+  const text = res.content[0].text;
+  assert.ok(!res.isError, `${name} failed: ${text}`);
+  return text;
+}
+
+async function callExpectError(tools, ctx, name, args = {}) {
+  const res = await tools.get(name).execute('id', args, undefined, undefined, ctx);
+  assert.ok(res.isError, `${name} should have failed, got: ${res.content[0].text}`);
+  return res.content[0].text;
+}
+
+function clearSubzeroEnv() {
+  delete process.env.SUBZERO_AGENT_NAME;
+  delete process.env.SUBZERO_TASK_ID;
+  delete process.env.SUBZERO_PROJECT_ROOT;
+}
+
+// Sanity check re-exported DSL & binary resolution helpers from modular index.mjs
+assert.deepEqual(parseTermExpr('compose(spec:a, spec:b)'), { Compose: [{ SpecAtom: 'a' }, { SpecAtom: 'b' }] });
+assert.deepEqual(parseTy('Unit'), 'Unit');
+assert.deepEqual(parseTy('FleetEnv'), { Schema: 'FleetEnv' });
+assert.deepEqual(buildGoal({ kind: 'explore', topic: 'arch' }), { Explore: 'arch' });
+assert.equal(validateMetricName('tests_passed', 'test'), 'tests_passed');
+assert.ok(typeof resolveEggBin() === 'string' && resolveEggBin().length > 0, 'resolveEggBin() must return a path');
+
+// ============================================================================
+// Suite 1: v4 Backwards Compatibility (Flat Workflow + Subzero Integration)
+// ============================================================================
+async function testV4Compatibility() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-compat-'));
+  const worktreeDir = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-wt-'));
+
+  try {
+    const { pi: parentPi, tools: parentTools, commands, events } = makeMockPi();
+    assert.equal(parentTools.size, 12, 'expected 12 egg v6 tools (11 v5 + egg_interfaces)');
+    assert.ok(parentTools.has('egg_decompose'), 'expected egg_decompose tool');
+    assert.ok(parentTools.has('egg_interfaces'), 'expected egg_interfaces tool');
+    assert.ok(commands.has('egg'), 'expected /egg command');
+    const parentCtx = { cwd: projectRoot, hasUI: false };
+    parentPi._handlers.get('session_start')?.({}, parentCtx);
+
+    const s0 = await call(parentTools, parentCtx, 'egg_init', {
+      root_idea: 'egglog_agent_memory',
+      specs: [{ name: 'integrated_memory', dom: 'Unit', cod: 'VerifiedEngine' }],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 1000 }],
+    });
+    assert.match(s0, /decompose : \{"egglog_agent_memory"\}/);
+
+    // Slot mismatch in egg_plan_workflow MUST be rejected immediately!
+    const slotErr = await callExpectError(parentTools, parentCtx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'explore', topic: 'algebra_designs' },
+        { kind: 'best_of', choice: 'design_choice', slot: 'best_design', metric: 'tests_passed', dir: 'max' },
+        { kind: 'want_dep', term: 'spec:integrated_memory', slot: 'wrong_slot_name' },
+      ],
+    });
+    assert.match(slotErr, /does not match any preceding best_of slot/);
+
+    // Plan entire sequential workflow with `parallel_explore` in ONE flat call (omitting htn_id tests Init parsing!)
+    const sPlan = await call(parentTools, parentCtx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'parallel_explore', topics: ['algebra_designs', 'telemetry_lenses'] },
+        { kind: 'best_of', choice: 'design_choice', slot: 'best_design', metric: 'tests_passed', dir: 'max' },
+        { kind: 'want_dep', term: 'spec:integrated_memory', slot: 'best_design' },
+      ],
+    });
+    assert.match(sPlan, /"algebra_designs"/);
+    assert.match(sPlan, /"telemetry_lenses"/);
+    assert.match(sPlan, /`explore:algebra_designs`/);
+    assert.match(sPlan, /`explore:telemetry_lenses`/);
+    assert.match(sPlan, /`want_dep:best_design`/);
+
+    // Self-recursive candidate MUST be rejected cleanly
+    const cycleErr = await callExpectError(parentTools, parentCtx, 'egg_plan', {
+      action: 'add_candidate',
+      choice: 'design_choice',
+      approach_id: 'bad_loop',
+      subgoal: { kind: 'open_best_of', dir: 'max', metric: 'tests_passed', slot: 'best_design', choice: 'design_choice' },
+    });
+    assert.match(cycleErr, /self-recursive/);
+
+    // Explorer submits design report + explore_done -> surfaces in frontier.verify -> critic closes WITHOUT mech!
+    process.env.SUBZERO_PROJECT_ROOT = projectRoot;
+    process.env.SUBZERO_AGENT_NAME = 'explorer';
+    process.env.SUBZERO_TASK_ID = 'sz-exp1';
+    const { tools: explorerTools } = makeMockPi();
+
+    await call(explorerTools, parentCtx, 'egg_submit', { id: 'design_report_v1' });
+    await call(explorerTools, parentCtx, 'egg_submit', { id: 'telemetry_report_v1' });
+    clearSubzeroEnv();
+
+    const sExpPending = await call(parentTools, parentCtx, 'egg_close', {
+      action: 'explore_done',
+      topic: 'algebra_designs',
+      report_art: 'design_report_v1',
+    });
+    assert.match(sExpPending, /\("design_report_v1", "\(Explore \\"algebra_designs\\"\)" \[needs: critic\]\)/);
+    await call(parentTools, parentCtx, 'egg_close', {
+      action: 'explore_done',
+      topic: 'telemetry_lenses',
+      report_art: 'telemetry_report_v1',
+    });
+
+    // Independent critic approves BOTH explore reports -> unlocks OpenBestOf!
+    process.env.SUBZERO_PROJECT_ROOT = projectRoot;
+    process.env.SUBZERO_AGENT_NAME = 'critic';
+    process.env.SUBZERO_TASK_ID = 'sz-c0';
+    const { tools: criticTools } = makeMockPi();
+    await call(criticTools, parentCtx, 'egg_verify', { action: 'pass_critic', art_id: 'design_report_v1' });
+    const sExpDone = await call(criticTools, parentCtx, 'egg_verify', { action: 'pass_critic', art_id: 'telemetry_report_v1' });
+    assert.doesNotMatch(sExpDone, /^- explore\s+:/m, 'both explore topics should be closed');
+    clearSubzeroEnv();
+
+    // Add 2 contenders via flat `egg_add_contender` + lease with string handles!
+    const c1Out = await call(parentTools, parentCtx, 'egg_add_contender', {
+      choice: 'design_choice',
+      approach_id: 'egraph_v1',
+      dom: 'Unit',
+      cod: 'Engine',
+      sla_checks: [
+        { metric: 'tests_passed', op: 'ge', value: 1 },
+        { metric: 'tick_ms', op: 'lt', value: 100 },
+      ],
+    });
+    assert.match(c1Out, /contender:design_choice:egraph_v1/);
+
+    await call(parentTools, parentCtx, 'egg_add_contender', {
+      choice: 'design_choice',
+      approach_id: 'datalog_v1',
+      dom: 'Unit',
+      cod: 'Engine',
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+
+    // Lease BOTH contenders via string handles -> frontier.refine suppressed, leases active!
+    await call(parentTools, parentCtx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_b1',
+      target: 'contender:design_choice:egraph_v1',
+    });
+    const sBothLeased = await call(parentTools, parentCtx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_b2',
+      target: 'contender:design_choice:datalog_v1',
+    });
+    assert.doesNotMatch(sBothLeased, /^- refine\s+:/m, 'all contenders leased -> refine frontier suppressed');
+    assert.doesNotMatch(sBothLeased, /CONFLICTS/i);
+    assert.match(sBothLeased, /leases\s*:/i);
+
+    // Worktree builder submits + tamper-proof self-approval block
+    process.env.SUBZERO_PROJECT_ROOT = projectRoot;
+    process.env.SUBZERO_AGENT_NAME = 'builder';
+    process.env.SUBZERO_TASK_ID = 'sz-b1';
+    const { tools: builderTools } = makeMockPi();
+    const worktreeCtx = { cwd: worktreeDir, hasUI: false };
+
+    await call(builderTools, worktreeCtx, 'egg_submit', {
+      id: 'impl_egraph_v1',
+      author: 'spoofed_author',
+      dom: 'Unit',
+      cod: 'Engine',
+      implements: 'spec:design_choice__egraph_v1',
+    });
+    assert.ok(!existsSync(path.join(worktreeDir, '.egg-memory')), 'worktree must NOT get its own isolated memory');
+    await call(builderTools, worktreeCtx, 'egg_verify', { action: 'pass_mech', art_id: 'impl_egraph_v1' });
+    await call(builderTools, worktreeCtx, 'egg_verify', { action: 'pass_critic', art_id: 'impl_egraph_v1', actor: 'critic' });
+    clearSubzeroEnv();
+
+    // Parent receives `subzero:turn-settled` (smart cap_on_fail: transient timeout ignored, 2 errors auto-cap)
+    events.emit('subzero:turn-settled', {
+      version: 1,
+      sessionId: 'sess-1',
+      taskId: 'sz-b1',
+      turn: 1,
+      agent: 'builder',
+      status: 'completed',
+      durationMs: 1234,
+      workspace: { kind: 'worktree', branch: 'subzero/sz-b1', commit: 'abc1234', startCommit: '0000000', path: worktreeDir, changed: true },
+      meta: { worker_id: 'w_b1', cap_on_fail: 'true' },
+    });
+    events.emit('subzero:turn-settled', {
+      version: 1,
+      sessionId: 'sess-1',
+      taskId: 'sz-b2',
+      turn: 1,
+      agent: 'builder',
+      status: 'failed',
+      failureKind: 'timeout',
+      meta: { worker_id: 'w_b2', cap_on_fail: 'true' },
+    });
+    await parentPi._flushEggSettles();
+
+    const sAfterTimeout = await call(parentTools, parentCtx, 'egg_next_step');
+    assert.match(sAfterTimeout, /design_choice__datalog_v1/, 'transient timeout must NOT cap contender');
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await call(parentTools, parentCtx, 'egg_lease', {
+        action: 'assign',
+        worker_id: 'w_b2',
+        target: 'contender:design_choice:datalog_v1',
+      });
+      events.emit('subzero:turn-settled', {
+        version: 1,
+        sessionId: 'sess-1',
+        taskId: `sz-b2-err-${attempt}`,
+        turn: attempt,
+        agent: 'builder',
+        status: 'failed',
+        failureKind: 'error',
+        meta: { worker_id: 'w_b2', cap_on_fail: 'true' },
+      });
+      await parentPi._flushEggSettles();
+    }
+    const sAfter2Errors = await call(parentTools, parentCtx, 'egg_next_step');
+    assert.doesNotMatch(sAfter2Errors, /design_choice__datalog_v1"\)/, '2 non-transient errors should cap datalog_v1');
+
+    const sUncapped = await call(parentTools, parentCtx, 'egg_close', {
+      action: 'uncap_branch',
+      target: 'contender:design_choice:datalog_v1',
+    });
+    assert.match(sUncapped, /design_choice__datalog_v1/, 'uncap_branch should restore contender');
+    await call(parentTools, parentCtx, 'egg_close', {
+      action: 'cap_branch',
+      target: 'contender:design_choice:datalog_v1',
+    });
+
+    const settlesLog = readFileSync(path.join(projectRoot, '.egg-memory', 'settles.jsonl'), 'utf8');
+    assert.match(settlesLog, /subzero\/sz-b1/);
+
+    // Critic uses atomic `pass_both` + `eval_perf` -> CloseChoice -> WantDep -> Root = Done!
+    process.env.SUBZERO_PROJECT_ROOT = projectRoot;
+    process.env.SUBZERO_AGENT_NAME = 'critic';
+    process.env.SUBZERO_TASK_ID = 'sz-c1';
+    const { tools: criticTools2 } = makeMockPi();
+
+    await call(criticTools2, parentCtx, 'egg_verify', { action: 'eval_perf', art_id: 'impl_egraph_v1', metric: 'tests_passed', lo: 12, hi: 12 });
+    await call(criticTools2, parentCtx, 'egg_verify', { action: 'eval_perf', art_id: 'impl_egraph_v1', metric: 'tick_ms', lo: 14, hi: 14 });
+    await call(criticTools2, parentCtx, 'egg_verify', { action: 'pass_both', art_id: 'impl_egraph_v1' });
+    clearSubzeroEnv();
+
+    const sWon = await call(parentTools, parentCtx, 'egg_close', { action: 'close_choice', choice: 'design_choice' });
+    assert.match(sWon, /"best_design": "impl_egraph_v1"/);
+
+    await call(parentTools, parentCtx, 'egg_submit', {
+      id: 'integrated_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'VerifiedEngine',
+      implements: 'spec:integrated_memory',
+      uses: [{ parent: 'impl_egraph_v1' }],
+      perf_metrics: [{ metric: 'tick_ms', lo: 1.0, hi: 1.1 }],
+    });
+    await call(parentTools, parentCtx, 'egg_verify', { action: 'eval_perf', art_id: 'integrated_v1', metric: 'tick_ms', lo: 1.5, hi: 1.5, actor: 'critic' });
+    const sDone = await call(parentTools, parentCtx, 'egg_verify', { action: 'pass_both', art_id: 'integrated_v1', actor: 'critic' });
+    assert.match(sDone, /Root status : \*\*Done\*\*/);
+    assert.doesNotMatch(sDone, /Flaky/i, 'self-reported perf_metrics must NOT collide with critic eval_perf');
+    assert.ok(sDone.length <= 1500, `snapshot exceeded 1500 chars: ${sDone.length}`);
+
+    console.log('PASS [Suite 1]: v4 backwards compatibility + subzero settle + atomic append-batch (snapshot:', sDone.length, 'chars)');
+  } finally {
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+    rmSync(worktreeDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// Suite 2: v5 Divide-and-Conquer (`egg_add_contender(stages, shared_deps)` + `egg_decompose`)
+// ============================================================================
+async function testDivideAndConquer() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-dnc-'));
+
+  try {
+    const { pi: parentPi, tools } = makeMockPi();
+    const ctx = { cwd: projectRoot, hasUI: false };
+    parentPi._handlers.get('session_start')?.({}, ctx);
+
+    // 1. Define shared spec `mock_fleet: Unit -> FleetEnv` and OpenBestOf workflow
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'fleet_router',
+      specs: [{ name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' }],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 1000 }],
+    });
+    await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'best_of', choice: 'router_choice', slot: 'best_router', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+
+    // Validation: mismatched consecutive stage types in `compose` MUST fail crisply!
+    const stageErr = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'router_choice',
+      approach_id: 'bad_types',
+      shared_deps: ['mock_fleet'],
+      stages: [
+        { name: 'bad_a', dom: 'FleetEnv', cod: 'TypeA' },
+        { name: 'bad_b', dom: 'TypeWrong', cod: 'RoutePlan' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(stageErr, /compose type mismatch/);
+
+    // 2. Register 2 contenders sharing `mock_fleet` via upgraded `egg_add_contender(shared_deps, stages)`
+    const c1 = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'router_choice',
+      approach_id: 'fast_path',
+      shared_deps: ['mock_fleet'],
+      stages: [
+        { name: 'parse_cfg', dom: 'FleetEnv', cod: 'Cfg' },
+        { name: 'dispatch_fast', dom: 'Cfg', cod: 'RoutePlan' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(c1, /`leaf:mock_fleet`/);
+    assert.match(c1, /`leaf:parse_cfg`/);
+    assert.match(c1, /`leaf:dispatch_fast`/);
+    assert.match(c1, /`contender:router_choice:fast_path`/);
+
+    const c2 = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'router_choice',
+      approach_id: 'safe_path',
+      shared_deps: ['spec:mock_fleet'], // also accepts optional `spec:` prefix
+      stages: [
+        { name: 'validate_env', dom: 'FleetEnv', cod: 'SafeEnv' },
+        { name: 'dispatch_safe', dom: 'SafeEnv', cod: 'RoutePlan' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(c2, /`leaf:validate_env`/);
+    assert.match(c2, /`leaf:dispatch_safe`/);
+    assert.match(c2, /leaves\s*:.*mock_fleet/i, 'shared leaf mock_fleet must appear in frontier leaves');
+
+    // 3. Lease `leaf:mock_fleet`, submit `mock_fleet_v1`, verify it surfaces in frontier.verify, and `pass_both` ONCE!
+    const sFleetLeased = await call(tools, ctx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_fleet',
+      target: 'leaf:mock_fleet',
+    });
+    assert.match(sFleetLeased, /leases\s*:/i);
+
+    const sFleetSubmitted = await call(tools, ctx, 'egg_submit', {
+      id: 'mock_fleet_v1',
+      author: 'builder_fleet',
+      dom: 'Unit',
+      cod: 'FleetEnv',
+      implements: 'spec:mock_fleet',
+    });
+    assert.match(sFleetSubmitted, /verify\s*:.*mock_fleet_v1/, 'leaf artifact must immediately surface in frontier.verify');
+
+    const sFleetProven = await call(tools, ctx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'mock_fleet_v1',
+      actor: 'critic',
+    });
+    // `mock_fleet` is now Proven ONCE and must disappear from frontier leaves for BOTH contenders!
+    const leavesLineAfterFleet = sFleetProven.split('\n').find((l) => /^- leaves\s*:/.test(l)) || '';
+    assert.doesNotMatch(leavesLineAfterFleet, /mock_fleet/, 'proven shared leaf mock_fleet must disappear from leaves for both contenders');
+    assert.match(leavesLineAfterFleet, /parse_cfg/);
+    assert.match(leavesLineAfterFleet, /validate_env/);
+
+    await call(tools, ctx, 'egg_lease', { action: 'release', worker_id: 'w_fleet' });
+
+    // 4. Register a 3rd monolithic contender and split it mid-run via `egg_decompose`!
+    await call(tools, ctx, 'egg_add_contender', {
+      choice: 'router_choice',
+      approach_id: 'mono_path',
+      dom: 'Unit',
+      cod: 'RoutePlan',
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+
+    // Type mismatch in `egg_decompose` MUST fail crisply!
+    const decompErr = await callExpectError(tools, ctx, 'egg_decompose', {
+      spec_name: 'router_choice__mono_path',
+      stages: [
+        { name: 'mono_bad_1', dom: 'Unit', cod: 'Foo' },
+        { name: 'mono_bad_2', dom: 'Bar', cod: 'RoutePlan' },
+      ],
+    });
+    assert.match(decompErr, /compose type mismatch/);
+
+    const sDecomposed = await call(tools, ctx, 'egg_decompose', {
+      spec_name: 'spec:router_choice__mono_path',
+      shared_deps: ['mock_fleet'],
+      stages: [
+        { name: 'mono_stage_a', dom: 'FleetEnv', cod: 'MidState' },
+        { name: 'mono_stage_b', dom: 'MidState', cod: 'RoutePlan' },
+      ],
+    });
+    assert.match(sDecomposed, /`leaf:mono_stage_a`/);
+    assert.match(sDecomposed, /`leaf:mono_stage_b`/);
+    const leavesLineAfterDecomp = sDecomposed.split('\n').find((l) => /^- leaves\s*:/.test(l)) || '';
+    assert.match(leavesLineAfterDecomp, /mono_stage_a/, 'new decomposed leaf mono_stage_a must appear in leaves');
+    assert.match(leavesLineAfterDecomp, /mono_stage_b/, 'new decomposed leaf mono_stage_b must appear in leaves');
+    assert.doesNotMatch(leavesLineAfterDecomp, /mock_fleet/, 'already-proven shared dep mock_fleet stays solved in decomposed contender');
+
+    // Lease decomposed leaf via `leaf:mono_stage_a` and verify direct `leaf:` prefix fallback works
+    await call(tools, ctx, 'egg_lease', { action: 'assign', worker_id: 'w_mono', target: 'leaf:mono_stage_a' });
+    await call(tools, ctx, 'egg_lease', { action: 'release', worker_id: 'w_mono' });
+
+    // 5. Prove all remaining leaves of Contender 1 -> verify `integrate` appears -> submit integration + eval_perf -> Done!
+    await call(tools, ctx, 'egg_lease', { action: 'assign', worker_id: 'w_c1_a', target: 'leaf:parse_cfg' });
+    await call(tools, ctx, 'egg_submit', {
+      id: 'parse_cfg_v1',
+      author: 'builder_a',
+      dom: 'FleetEnv',
+      cod: 'Cfg',
+      implements: 'spec:parse_cfg',
+      uses: [{ parent: 'mock_fleet_v1' }],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'parse_cfg_v1', actor: 'critic' });
+    await call(tools, ctx, 'egg_lease', { action: 'release', worker_id: 'w_c1_a' });
+
+    await call(tools, ctx, 'egg_lease', { action: 'assign', worker_id: 'w_c1_b', target: 'leaf:dispatch_fast' });
+    await call(tools, ctx, 'egg_submit', {
+      id: 'dispatch_fast_v1',
+      author: 'builder_b',
+      dom: 'Cfg',
+      cod: 'RoutePlan',
+      implements: 'spec:dispatch_fast',
+      uses: [{ parent: 'parse_cfg_v1' }],
+    });
+    const sReadyToIntegrate = await call(tools, ctx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'dispatch_fast_v1',
+      actor: 'critic',
+    });
+    await call(tools, ctx, 'egg_lease', { action: 'release', worker_id: 'w_c1_b' });
+
+    assert.match(sReadyToIntegrate, /integrate\s*:/i, 'once all leaves of fast_path are proven, integrate frontier must appear');
+
+    // Submit integrated contender artifact using flat outer spec `spec:router_choice__fast_path` + pass_both + eval_perf
+    await call(tools, ctx, 'egg_submit', {
+      id: 'fast_path_v1',
+      author: 'builder_int',
+      dom: 'Unit',
+      cod: 'RoutePlan',
+      implements: 'spec:router_choice__fast_path',
+      uses: [
+        { parent: 'mock_fleet_v1' },
+        { parent: 'parse_cfg_v1' },
+        { parent: 'dispatch_fast_v1' },
+      ],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'fast_path_v1', actor: 'critic' });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'fast_path_v1',
+      metric: 'tests_passed',
+      lo: 24,
+      hi: 24,
+      actor: 'critic',
+    });
+
+    // Cap the other two contenders and close the choice -> Root status = Done!
+    await call(tools, ctx, 'egg_close', { action: 'cap_branch', target: 'contender:router_choice:safe_path' });
+    await call(tools, ctx, 'egg_close', { action: 'cap_branch', target: 'contender:router_choice:mono_path' });
+    const sDone = await call(tools, ctx, 'egg_close', { action: 'close_choice', choice: 'router_choice' });
+
+    assert.match(sDone, /"best_router": "fast_path_v1"/);
+    assert.match(sDone, /Root status : \*\*Done\*\*/);
+    assert.ok(sDone.length <= 1500, `snapshot exceeded 1500 chars: ${sDone.length}`);
+
+    console.log('PASS [Suite 2]: v5 Divide-and-Conquer (shared_deps, stages, egg_decompose, leaves -> integrate -> Done; snapshot:', sDone.length, 'chars)');
+  } finally {
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// Suite 3: Hardened Validation Regressions & `combinator: "and"` Support
+// ============================================================================
+async function testValidationAndAndCombinator() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-val-'));
+
+  try {
+    const { pi: parentPi, tools } = makeMockPi();
+    const ctx = { cwd: projectRoot, hasUI: false };
+    parentPi._handlers.get('session_start')?.({}, ctx);
+
+    const stateFile = path.join(projectRoot, '.egg-memory', 'state.jsonl');
+    const handlesFile = path.join(projectRoot, '.egg-memory', 'handles.json');
+
+    // 1. Invalid `egg_init` SLA (`min_lo > max_hi`) MUST fail cleanly without creating state.jsonl!
+    const badSlaErr = await callExpectError(tools, ctx, 'egg_init', {
+      root_idea: 'bad_init_goal',
+      specs: [{ name: 'ok_spec', dom: 'Unit', cod: 'Out' }],
+      slas: [{ metric: 'latency_ms', min_lo: 500, max_hi: 100 }],
+    });
+    assert.match(badSlaErr, /min_lo.*must be <= max_hi/);
+    assert.ok(!existsSync(stateFile), 'invalid egg_init SLA must not create half-initialized state.jsonl');
+
+    // 2. Valid init with shared deps + target specs for both `compose` and `and`
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'validation_suite',
+      specs: [
+        { name: 'shared_a', dom: 'Unit', cod: 'EnvA' },
+        { name: 'shared_b', dom: 'EnvA', cod: 'EnvB' },
+        { name: 'shared_wrong', dom: 'OtherIn', cod: 'OtherOut' },
+        { name: 'shared_and', dom: 'Unit', cod: 'Report' },
+        { name: 'target_and', dom: 'Unit', cod: 'Report' },
+        { name: 'target_compose', dom: 'Unit', cod: 'Final' },
+      ],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 100 }],
+    });
+    await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'best_of', choice: 'val_choice', slot: 'best_val', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+
+    const snapshotBeforeBadCalls = readFileSync(stateFile, 'utf8');
+
+    // 3. Undefined `shared_deps` rejected cleanly
+    const undefShared1 = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'undef_dep',
+      shared_deps: ['does_not_exist'],
+      stages: [{ name: 's1', dom: 'EnvA', cod: 'Final' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(undefShared1, /is not defined in state\.jsonl/);
+
+    // 4. Undefined `spec_name` in `egg_decompose` rejected cleanly
+    const undefSpec = await callExpectError(tools, ctx, 'egg_decompose', {
+      spec_name: 'ghost_spec',
+      stages: [
+        { name: 'g1', dom: 'Unit', cod: 'Mid' },
+        { name: 'g2', dom: 'Mid', cod: 'Final' },
+      ],
+    });
+    assert.match(undefSpec, /is not defined in state\.jsonl/);
+
+    // 5. Duplicate entries in `shared_deps` rejected cleanly
+    const dupShared = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'dup_dep',
+      combinator: 'and',
+      shared_deps: ['shared_and', 'spec:shared_and'],
+      stages: [{ name: 's_and_extra', dom: 'Unit', cod: 'Report' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(dupShared, /duplicate spec "shared_and" in shared_deps/);
+
+    // 6. Overlap between `shared_deps` and `stages` rejected cleanly
+    const overlapErr = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'overlap_dep',
+      shared_deps: ['shared_a'],
+      stages: [{ name: 'shared_a', dom: 'Unit', cod: 'EnvA' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(overlapErr, /overlaps with shared_deps/);
+
+    // 7. Bad `shared_deps[0] -> shared_deps[1]` chaining in `compose` rejected cleanly
+    const badSharedChain = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'bad_shared_chain',
+      shared_deps: ['shared_a', 'shared_wrong'],
+      stages: [{ name: 's_tail', dom: 'OtherOut', cod: 'Final' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(badSharedChain, /compose type mismatch between "shared_a" \(cod="EnvA"\) and "shared_wrong" \(dom="OtherIn"\)/);
+
+    // 8. Bad `shared_deps[last] -> stages[0]` chaining in `compose` rejected cleanly
+    const badSharedToStage = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'bad_shared_to_stage',
+      shared_deps: ['shared_a', 'shared_b'],
+      stages: [{ name: 's_bad_dom', dom: 'WrongEnv', cod: 'Final' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(badSharedToStage, /compose type mismatch between "shared_b" \(cod="EnvB"\) and "s_bad_dom" \(dom="WrongEnv"\)/);
+
+    // 9. `< 2` combined specs in `egg_decompose` rejected cleanly
+    const singleStageErr = await callExpectError(tools, ctx, 'egg_decompose', {
+      spec_name: 'target_compose',
+      stages: [{ name: 'alias_only', dom: 'Unit', cod: 'Final' }],
+    });
+    assert.match(singleStageErr, /at least 2 combined specs/);
+
+    // 10. Outer `(dom, cod)` mismatch in `egg_decompose` rejected cleanly
+    const outerSigErr = await callExpectError(tools, ctx, 'egg_decompose', {
+      spec_name: 'target_compose',
+      shared_deps: ['shared_a'],
+      stages: [{ name: 'wrong_final_cod', dom: 'EnvA', cod: 'NotFinal' }],
+    });
+    assert.match(outerSigErr, /signature mismatch for "target_compose"/);
+
+    // 11. Conflicting spec redefinition in `stages` rejected cleanly
+    const conflictRedef = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'redef_conflict',
+      stages: [
+        { name: 'shared_a', dom: 'Unit', cod: 'DifferentCod' },
+        { name: 'tail_redef', dom: 'DifferentCod', cod: 'Final' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(conflictRedef, /conflicts with existing spec signature/);
+
+    // 12. Mismatched `dom`/`cod` in `combinator: "and"` rejected cleanly for BOTH `egg_add_contender` and `egg_decompose`
+    const badAndContender = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'bad_and',
+      combinator: 'and',
+      shared_deps: ['shared_and'],
+      stages: [{ name: 'and_bad_cod', dom: 'Unit', cod: 'WrongReport' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(badAndContender, /and type mismatch/);
+
+    const badAndDecomp = await callExpectError(tools, ctx, 'egg_decompose', {
+      spec_name: 'target_and',
+      combinator: 'and',
+      stages: [
+        { name: 'and_d1', dom: 'Unit', cod: 'Report' },
+        { name: 'and_d2', dom: 'WrongIn', cod: 'Report' },
+      ],
+    });
+    assert.match(badAndDecomp, /and type mismatch/);
+
+    // Verify ZERO state.jsonl corruption across ALL 11 validation rejections above!
+    assert.equal(
+      readFileSync(stateFile, 'utf8'),
+      snapshotBeforeBadCalls,
+      'rejected validation calls must never append to or corrupt state.jsonl'
+    );
+
+    // 13. Valid `combinator: "and"` in `egg_add_contender` + `egg_decompose`, and `compose` with `shared_deps`
+    const okAndContender = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'good_and',
+      combinator: 'and',
+      shared_deps: ['shared_and'],
+      stages: [
+        { name: 'and_leaf_1', dom: 'Unit', cod: 'Report' },
+        { name: 'and_leaf_2', dom: 'Unit', cod: 'Report' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(okAndContender, /and\(spec:shared_and, spec:and_leaf_1, spec:and_leaf_2\)/);
+    assert.match(okAndContender, /`leaf:and_leaf_1`/);
+
+    const okComposeContender = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'val_choice',
+      approach_id: 'good_compose',
+      combinator: 'compose',
+      shared_deps: ['shared_a', 'shared_b'],
+      stages: [{ name: 'compose_tail', dom: 'EnvB', cod: 'Final' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(okComposeContender, /compose\(spec:shared_a, spec:shared_b, spec:compose_tail\)/);
+
+    const okAndDecomp = await call(tools, ctx, 'egg_decompose', {
+      spec_name: 'target_and',
+      combinator: 'and',
+      shared_deps: ['shared_and'],
+      stages: [{ name: 'target_and_branch', dom: 'Unit', cod: 'Report' }],
+    });
+    assert.match(okAndDecomp, /Decomposed `spec:target_and` = `and\(spec:shared_and, spec:target_and_branch\)`/);
+
+    // Verify contender handles carry `dom`, `cod`, flat `spec:<choice>__<approach>`, and `staged: true`!
+    const handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles['contender:val_choice:good_and']?.dom, 'Unit');
+    assert.equal(handles['contender:val_choice:good_and']?.cod, 'Report');
+    assert.equal(handles['contender:val_choice:good_and']?.implements, 'spec:val_choice__good_and');
+    assert.equal(handles['contender:val_choice:good_and']?.staged, true);
+    assert.equal(handles['contender:val_choice:good_compose']?.dom, 'Unit');
+    assert.equal(handles['contender:val_choice:good_compose']?.cod, 'Final');
+    assert.equal(handles['contender:val_choice:good_compose']?.implements, 'spec:val_choice__good_compose');
+    assert.equal(handles['contender:val_choice:good_compose']?.staged, true);
+    assert.equal(handles['leaf:shared_a']?.dom, 'Unit');
+    assert.equal(handles['leaf:shared_a']?.cod, 'EnvA');
+
+    console.log('PASS [Suite 3]: Hardened validation + zero state corruption + `and` combinator + contender dom/cod');
+  } finally {
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// Suite 4: v5.1 Dogfood Regression Tests (Flat Outer Spec, Handle Shortcuts,
+//          implements=null Warning, Strict Metric Identifiers + notes, Handle Labels)
+// ============================================================================
+async function testV51DogfoodRegressions() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-dogfood-'));
+
+  try {
+    const { pi: parentPi, tools } = makeMockPi();
+    const ctx = { cwd: projectRoot, hasUI: false };
+    parentPi._handlers.get('session_start')?.({}, ctx);
+
+    const stateFile = path.join(projectRoot, '.egg-memory', 'state.jsonl');
+    const handlesFile = path.join(projectRoot, '.egg-memory', 'handles.json');
+
+    // 1. Reject prose metric in `egg_init` before creating state.jsonl
+    const badInitMetric = await callExpectError(tools, ctx, 'egg_init', {
+      root_idea: 'fleet_v51',
+      slas: [{ metric: 'tests_passed=50 (fresh run)', min_lo: 1, max_hi: 100 }],
+    });
+    assert.match(badInitMetric, /must be a short identifier.*put commentary in "notes" instead/);
+    assert.ok(!existsSync(stateFile), 'bad metric in egg_init must not create state.jsonl');
+
+    // 2. Valid init + workflow
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'fleet_v51',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'fleet_arch__conflict_outer', dom: 'Unit', cod: 'WrongCod' },
+      ],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 1000 }],
+    });
+    await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'best_of', choice: 'fleet_arch', slot: 'best_fleet', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+
+    // 3. Reject conflicting outer spec or stage name duplicating outer tag without corrupting state.jsonl
+    const snapBeforeOuterErrs = readFileSync(stateFile, 'utf8');
+    const conflictOuterErr = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'conflict_outer',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'co_stage', dom: 'FleetEnv', cod: 'FleetOut' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(conflictOuterErr, /outer contender spec "fleet_arch__conflict_outer" conflicts/);
+
+    const dupOuterErr = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'dup_stage',
+      stages: [{ name: 'fleet_arch__dup_stage', dom: 'Unit', cod: 'FleetOut' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(dupOuterErr, /outer contender spec "fleet_arch__dup_stage" cannot duplicate/);
+
+    const badSlaMetric = await callExpectError(tools, ctx, 'egg_plan', {
+      action: 'set_sla',
+      metric: 'p99 latency (ms)',
+      min_lo: 0,
+      max_hi: 100,
+    });
+    assert.match(badSlaMetric, /must be a short identifier/);
+
+    const badCheckMetric = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'bad_metric',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'bm_stage', dom: 'FleetEnv', cod: 'FleetOut' }],
+      sla_checks: [{ metric: 'tests passed >= 10', op: 'ge', value: 10 }],
+    });
+    assert.match(badCheckMetric, /must be a short identifier/);
+
+    const badObsMetric = await callExpectError(tools, ctx, 'egg_observe', {
+      action: 'observe_ext',
+      term: 'spec:mock_fleet',
+      metric: 'score=100 (verified)',
+      lo: 100,
+      hi: 100,
+    });
+    assert.match(badObsMetric, /must be a short identifier/);
+
+    assert.equal(readFileSync(stateFile, 'utf8'), snapBeforeOuterErrs, 'rejected calls must not corrupt state.jsonl');
+
+    // 4. Register two staged contenders -> verify flat outer spec + DecomposeSpec + handle label formatting
+    const sidecarOut = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'sidecar',
+      shared_deps: ['mock_fleet'],
+      stages: [
+        { name: 'sc_cfg', dom: 'FleetEnv', cod: 'SidecarCfg' },
+        { name: 'sc_run', dom: 'SidecarCfg', cod: 'FleetOut' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(sidecarOut, /implements: "spec:fleet_arch__sidecar"/);
+    assert.match(
+      sidecarOut,
+      /`contender:fleet_arch:sidecar` \(integrate\/cap only — lease `leaf:\*` to build, implements: `spec:fleet_arch__sidecar`, type: `Unit -> FleetOut`\)/
+    );
+
+    await call(tools, ctx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'proxy',
+      shared_deps: ['mock_fleet'],
+      stages: [
+        { name: 'px_cfg', dom: 'FleetEnv', cod: 'ProxyCfg' },
+        { name: 'px_run', dom: 'ProxyCfg', cod: 'FleetOut' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+
+    const stateJsonl = readFileSync(stateFile, 'utf8');
+    assert.match(stateJsonl, /"event":"DefineSpec","name":"fleet_arch__sidecar"/);
+    assert.match(stateJsonl, /"event":"DecomposeSpec","spec_name":"fleet_arch__sidecar"/);
+
+    const handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles['contender:fleet_arch:sidecar']?.implements, 'spec:fleet_arch__sidecar');
+    assert.equal(handles['contender:fleet_arch:sidecar']?.staged, true);
+
+    const snapHandles = await call(tools, ctx, 'egg_next_step');
+    assert.ok(snapHandles.length <= 1500, `snapshot with staged handles exceeded 1500 chars: ${snapHandles.length}`);
+    assert.match(
+      snapHandles,
+      /- `contender:fleet_arch:sidecar` \(integrate\/cap only — lease `leaf:\*` to build, implements: `spec:fleet_arch__sidecar`, type: `Unit -> FleetOut`\)/
+    );
+
+    // 5. `egg_submit` with implements=null + typed dom/cod while leaves open -> emits ⚠️ reminder!
+    const warnLeaves = await call(tools, ctx, 'egg_submit', {
+      id: 'oops_missing_impl_leaf',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'FleetEnv',
+    });
+    assert.match(warnLeaves, /⚠️ Registered `oops_missing_impl_leaf` with implements=null while leaves\/integrate are open\./);
+
+    // Untyped exploration/report artifact with implements=null must NOT emit ⚠️ reminder!
+    const noWarnReport = await call(tools, ctx, 'egg_submit', {
+      id: 'notes_report_v1',
+      author: 'explorer',
+    });
+    assert.doesNotMatch(noWarnReport, /⚠️/);
+
+    // 6. Prove all leaves of `sidecar` and `proxy` (testing `leaf:` handle shortcut on `egg_submit` too!)
+    await call(tools, ctx, 'egg_submit', {
+      id: 'mock_fleet_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'FleetEnv',
+      implements: 'leaf:mock_fleet',
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'mock_fleet_v1', actor: 'critic' });
+
+    for (const [id, spec, dom, cod, parent] of [
+      ['sc_cfg_v1', 'spec:sc_cfg', 'FleetEnv', 'SidecarCfg', 'mock_fleet_v1'],
+      ['sc_run_v1', 'spec:sc_run', 'SidecarCfg', 'FleetOut', 'sc_cfg_v1'],
+      ['px_cfg_v1', 'spec:px_cfg', 'FleetEnv', 'ProxyCfg', 'mock_fleet_v1'],
+      ['px_run_v1', 'spec:px_run', 'ProxyCfg', 'FleetOut', 'px_cfg_v1'],
+    ]) {
+      await call(tools, ctx, 'egg_submit', {
+        id,
+        author: 'builder',
+        dom,
+        cod,
+        implements: spec,
+        uses: [{ parent }],
+      });
+      await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: id, actor: 'critic' });
+    }
+
+    // 7. `egg_submit` with implements=null + typed dom/cod while integrate open -> emits ⚠️ reminder!
+    const warnIntegrate = await call(tools, ctx, 'egg_submit', {
+      id: 'oops_missing_impl_int',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'FleetOut',
+    });
+    assert.match(warnIntegrate, /⚠️ Registered `oops_missing_impl_int` with implements=null while leaves\/integrate are open\./);
+
+    // 8. Integrate `sidecar` with flat `implements: "spec:fleet_arch__sidecar"`
+    await call(tools, ctx, 'egg_submit', {
+      id: 'sidecar_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'FleetOut',
+      implements: 'spec:fleet_arch__sidecar',
+      uses: [{ parent: 'mock_fleet_v1' }, { parent: 'sc_cfg_v1' }, { parent: 'sc_run_v1' }],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'sidecar_v1', actor: 'critic' });
+
+    // `eval_perf` rejects prose metric cleanly WITHOUT corrupting state.jsonl!
+    const snapBeforeBadEval = readFileSync(stateFile, 'utf8');
+    const badEvalErr = await callExpectError(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'sidecar_v1',
+      metric: 'tests_passed=50 (fresh run)',
+      lo: 50,
+      hi: 50,
+      actor: 'critic',
+    });
+    assert.match(badEvalErr, /eval_perf: metric "tests_passed=50 \(fresh run\)" must be a short identifier.*put commentary in "notes" instead/);
+    assert.equal(readFileSync(stateFile, 'utf8'), snapBeforeBadEval, 'bad eval_perf metric must not corrupt state.jsonl');
+
+    // `eval_perf` accepts clean identifier + optional `notes`!
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'sidecar_v1',
+      metric: 'tests_passed',
+      lo: 50,
+      hi: 50,
+      notes: 'fresh run',
+      actor: 'critic',
+    });
+
+    // 9. Integrate `proxy` via handle shortcut `implements: "contender:fleet_arch:proxy"`!
+    await call(tools, ctx, 'egg_submit', {
+      id: 'proxy_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'FleetOut',
+      implements: 'contender:fleet_arch:proxy',
+      uses: [{ parent: 'mock_fleet_v1' }, { parent: 'px_cfg_v1' }, { parent: 'px_run_v1' }],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'proxy_v1', actor: 'critic' });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'proxy_v1',
+      metric: 'tests_passed',
+      lo: 42,
+      hi: 42,
+      notes: 'baseline run',
+      actor: 'critic',
+    });
+
+    // 10. Close choice -> sidecar_v1 wins (50 > 42) and Root = Done!
+    const sDone = await call(tools, ctx, 'egg_close', { action: 'close_choice', choice: 'fleet_arch' });
+    assert.match(sDone, /"best_fleet": "sidecar_v1"/);
+    assert.match(sDone, /Root status : \*\*Done\*\*/);
+    assert.ok(sDone.length <= 1500, `snapshot exceeded 1500 chars: ${sDone.length}`);
+
+    console.log('PASS [Suite 4]: v5.1 dogfood regressions (flat outer spec, handle shortcuts, implements=null warning, strict metrics + notes, staged labels; snapshot:', sDone.length, 'chars)');
+  } finally {
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// Suite 5: v6 Upgrades (Handle Pruning, Non-Starving nextStepWithHandles,
+//          Post-Compaction State Card, Compact Reject Spill, Harness Oracle Gate,
+//          Size Advisory, TagExploreArtifact, RegisterInterface/egg_interfaces,
+//          RetractArtifact, SupersedePlan)
+// ============================================================================
+async function testV6Upgrades() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v6-'));
+
+  try {
+    const { pi, tools, sentMessages } = makeMockPi();
+    const idleCtx = { cwd: projectRoot, hasUI: false, isIdle: () => true };
+    const busyCtx = { cwd: projectRoot, hasUI: false, isIdle: () => false };
+    pi._handlers.get('session_start')?.({}, idleCtx);
+
+    const stateFile = path.join(projectRoot, '.egg-memory', 'state.jsonl');
+    const handlesFile = path.join(projectRoot, '.egg-memory', 'handles.json');
+    const harnessesFile = path.join(projectRoot, '.egg-memory', 'harnesses.json');
+    const interfacesFile = path.join(projectRoot, '.egg-memory', 'interfaces.json');
+
+    // 1. Init with specs and SLAs
+    await call(tools, idleCtx, 'egg_init', {
+      root_idea: 'v6_lifecycle_goal',
+      specs: [
+        { name: 'shared_core', dom: 'Unit', cod: 'Core' },
+        { name: 'coarse_spec', dom: 'Unit', cod: 'Final' },
+      ],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 1000 }],
+    });
+
+    // 2. Plan v1 -> supersede via egg_plan_workflow(supersedes_plan_id) -> verify old handles pruned!
+    await call(tools, idleCtx, 'egg_plan_workflow', {
+      plan_id: 'plan_v1',
+      steps: [
+        { kind: 'explore', topic: 'stale_topic_v1' },
+        { kind: 'refine', term: 'spec:coarse_spec' },
+      ],
+    });
+    let handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles._active_plan, 'plan_v1');
+    assert.ok('explore:stale_topic_v1' in handles);
+
+    await call(tools, idleCtx, 'egg_plan_workflow', {
+      plan_id: 'plan_v2',
+      supersedes_plan_id: 'plan_v1',
+      steps: [
+        { kind: 'explore', topic: 'active_topic_v2' },
+        { kind: 'best_of', choice: 'arch_v2', slot: 'best_arch', metric: 'tests_passed', dir: 'max' },
+        { kind: 'want_dep', term: 'spec:coarse_spec', slot: 'best_arch' },
+      ],
+    });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles._active_plan, 'plan_v2');
+    assert.ok(!('explore:stale_topic_v1' in handles), 'old plan_v1 handles must be pruned on supersede');
+    assert.ok('explore:active_topic_v2' in handles);
+
+    // 3. `egg_submit({ topic })` batches TagExploreArtifact -> pass_critic auto-closes Explore & prunes handle!
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'exp_report_v2',
+      author: 'explorer',
+      kind: 'report',
+      topic: 'active_topic_v2',
+    });
+    const sAfterTopicPass = await call(tools, idleCtx, 'egg_verify', {
+      action: 'pass_critic',
+      art_id: 'exp_report_v2',
+      actor: 'critic',
+    });
+    assert.doesNotMatch(sAfterTopicPass, /^- explore\s*:/m, 'TagExploreArtifact + pass_critic should auto-close Explore');
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok(!('explore:active_topic_v2' in handles), 'proven explore handle must be pruned');
+
+    // 4. `egg_add_contender` with oversized stage triggers non-blocking size advisory!
+    const advContender = await call(tools, idleCtx, 'egg_add_contender', {
+      choice: 'arch_v2',
+      approach_id: 'alpha',
+      shared_deps: ['shared_core'],
+      stages: [
+        { name: 'alpha_s1', dom: 'Core', cod: 'MidA', brief_chars: 4500, files: 6, loc_estimate: 520 },
+        { name: 'alpha_s2', dom: 'MidA', cod: 'Final' },
+      ],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(advContender, /Advisory \(egg_decompose\):.*alpha_s1.*brief_chars=4500>4000.*files=6>4.*loc_estimate=520>400/);
+
+    await call(tools, idleCtx, 'egg_add_contender', {
+      choice: 'arch_v2',
+      approach_id: 'beta',
+      shared_deps: ['shared_core'],
+      stages: [{ name: 'beta_s1', dom: 'Core', cod: 'Final' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+
+    // 5. `cap_branch` hides handle from snapshot while keeping it resolvable; `uncap_branch` restores it!
+    const sCapped = await call(tools, idleCtx, 'egg_close', {
+      action: 'cap_branch',
+      target: 'contender:arch_v2:beta',
+    });
+    assert.doesNotMatch(sCapped, /`contender:arch_v2:beta`/, 'capped handle must be hidden from Lease Handles');
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles['contender:arch_v2:beta']?.capped, true);
+
+    const sUncapped = await call(tools, idleCtx, 'egg_close', {
+      action: 'uncap_branch',
+      target: 'contender:arch_v2:beta',
+    });
+    assert.match(sUncapped, /`contender:arch_v2:beta`/, 'uncapped handle must reappear in Lease Handles');
+
+    // 6. `egg_decompose` size advisory (non-blocking)
+    const advDecomp = await call(tools, idleCtx, 'egg_decompose', {
+      spec_name: 'alpha_s1',
+      stages: [
+        { name: 'alpha_s1_a', dom: 'Core', cod: 'SubMid', loc_estimate: 450 },
+        { name: 'alpha_s1_b', dom: 'SubMid', cod: 'MidA' },
+      ],
+    });
+    assert.match(advDecomp, /Advisory \(egg_decompose\):.*alpha_s1_a.*loc_estimate=450>400/);
+
+    // 7. `egg_submit({ exports, brief_chars })` + `egg_interfaces` (unproven vs proven) + leaf handle pruning!
+    const advSubmit = await call(tools, idleCtx, 'egg_submit', {
+      id: 'shared_core_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'Core',
+      implements: 'spec:shared_core',
+      brief_chars: 4200,
+      exports: [
+        { file: 'src/core.mjs', symbols: ['initCore', 'CoreCtx'], signature: 'initCore(): CoreCtx' },
+      ],
+    });
+    assert.match(advSubmit, /Advisory \(egg_decompose\):.*shared_core_v1.*brief_chars=4200>4000/);
+
+    const ifacesBefore = await call(tools, idleCtx, 'egg_interfaces');
+    assert.match(ifacesBefore, /No proven interfaces/);
+    const ifacesDraft = await call(tools, idleCtx, 'egg_interfaces', { include_unproven: true });
+    assert.match(ifacesDraft, /shared_core.*src\/core\.mjs.*initCore, CoreCtx/);
+
+    await call(tools, idleCtx, 'egg_verify', { action: 'pass_both', art_id: 'shared_core_v1', actor: 'critic' });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok(!('leaf:shared_core' in handles), 'proven leaf:shared_core handle must be pruned');
+
+    const ifacesProven = await call(tools, idleCtx, 'egg_interfaces', { spec: 'spec:shared_core' });
+    assert.match(ifacesProven, /shared_core.*proven.*src\/core\.mjs.*initCore, CoreCtx/);
+    assert.ok(ifacesProven.length <= 1500);
+
+    // 8. `egg_verify(reject)` > 120-char feedback spill + <= 120-char cap in state.jsonl!
+    const longFeedback =
+      'The implementation has multiple critical issues: ' +
+      '1) missing boundary check on empty array input, ' +
+      '2) unhandled promise rejection in retry loop, ' +
+      '3) race condition when two workers flush concurrently.';
+    assert.ok(longFeedback.length > 120);
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'shared_core_v1',
+      target: 'spec:shared_core',
+      feedback: longFeedback,
+    });
+    const spillFile = path.join(projectRoot, '.egg-memory', 'rejections', 'shared_core_v1.md');
+    assert.ok(existsSync(spillFile), 'long rejection feedback must spill to .egg-memory/rejections/<art_id>.md');
+    assert.match(readFileSync(spillFile, 'utf8'), /race condition when two workers flush concurrently/);
+    const rejectLine = readFileSync(stateFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l))
+      .find((e) => e.event === 'RejectReview' && e.art_id === 'shared_core_v1');
+    assert.ok(rejectLine, 'RejectReview event must be recorded in state.jsonl');
+    assert.ok(
+      rejectLine.feedback.length <= 120,
+      `RejectReview.feedback exceeded 120 chars: ${rejectLine.feedback.length} (${rejectLine.feedback})`
+    );
+    assert.match(rejectLine.feedback, /\[.egg-memory\/rejections\/shared_core_v1\.md\]$/);
+
+    // Custom report_path spill
+    const customReport = '.egg-memory/rejections/custom_report.md';
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'shared_core_v1',
+      target: 'spec:shared_core',
+      feedback: longFeedback,
+      report_path: customReport,
+    });
+    assert.ok(existsSync(path.join(projectRoot, customReport)));
+
+    // 9. Harness Oracle Feasibility Gate
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'bench_harness_v1',
+      author: 'builder',
+      kind: 'harness',
+    });
+    let harnesses = JSON.parse(readFileSync(harnessesFile, 'utf8'));
+    assert.equal(harnesses.bench_harness_v1?.oracle_verified, false);
+
+    const oracleGateErr = await callExpectError(tools, idleCtx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'bench_harness_v1',
+      actor: 'critic',
+    });
+    assert.match(oracleGateErr, /oracle_verified: true/);
+
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'bench_harness_v1',
+      actor: 'critic',
+      oracle_verified: true,
+      oracle_evidence: 'verified all SLA bounds satisfiable on baseline fixture',
+    });
+    harnesses = JSON.parse(readFileSync(harnessesFile, 'utf8'));
+    assert.equal(harnesses.bench_harness_v1?.oracle_verified, true);
+    const stateTextAfterOracle = readFileSync(stateFile, 'utf8');
+    assert.match(stateTextAfterOracle, /"claim":"oracle_feasible:bench_harness_v1"/);
+
+    // 10. Non-starving `nextStepWithHandles` under heavy contender/handle load
+    for (let i = 1; i <= 8; i++) {
+      await call(tools, idleCtx, 'egg_add_contender', {
+        choice: 'arch_v2',
+        approach_id: `stress_${i}`,
+        dom: 'Unit',
+        cod: 'Final',
+        sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+      });
+    }
+    const snapHeavy = await call(tools, idleCtx, 'egg_next_step');
+    assert.ok(snapHeavy.length <= 1500, `heavy snapshot exceeded 1500 chars: ${snapHeavy.length}`);
+    assert.match(snapHeavy, /## Lease Handles \(for egg_lease target\)/, 'Lease Handles section must NEVER be starved');
+
+    // 11. Zero-Token Post-Compaction State Card (idle + mid-loop + no double injection + env guard)
+    // 11a. Idle `/compact` -> queues pendingCompactCard -> delivered on first before_agent_start only
+    await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
+    assert.equal(sentMessages.length, 0, 'idle session_compact must NOT call sendMessage directly');
+    const firstTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
+    assert.ok(firstTurn?.message, 'first before_agent_start after idle compact must return state card');
+    assert.equal(firstTurn.message.customType, 'egg-memory:state-card');
+    assert.equal(firstTurn.message.display, false);
+    assert.ok(firstTurn.message.content.length <= 1500, `state card exceeded 1500 chars: ${firstTurn.message.content.length}`);
+    assert.match(firstTurn.message.content, /Guardrail: Stay in coordinator role/);
+    assert.match(firstTurn.message.content, /Proven Interfaces:.*shared_core/);
+    assert.match(firstTurn.message.content, /## Lease Handles/);
+    const secondTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
+    assert.equal(secondTurn, undefined, 'second before_agent_start must NOT double-inject state card');
+
+    // 11b. Mid-loop compaction -> calls sendMessage(steer) immediately -> before_agent_start returns undefined
+    await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
+    assert.equal(sentMessages.length, 1, 'mid-loop session_compact must deliver via pi.sendMessage');
+    assert.equal(sentMessages[0].opts?.deliverAs, 'steer');
+    assert.equal(sentMessages[0].opts?.triggerTurn, false);
+    assert.equal(sentMessages[0].msg?.customType, 'egg-memory:state-card');
+    assert.ok(sentMessages[0].msg.content.length <= 1500);
+    const afterMidLoop = await pi._handlers.get('before_agent_start')?.({}, busyCtx);
+    assert.equal(afterMidLoop, undefined, 'no double injection after mid-loop sendMessage');
+
+    // 11c. Env guard `EGG_DISABLE_COMPACT_CARD=1`
+    process.env.EGG_DISABLE_COMPACT_CARD = '1';
+    await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
+    await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
+    const disabledTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
+    delete process.env.EGG_DISABLE_COMPACT_CARD;
+    assert.equal(sentMessages.length, 1, 'EGG_DISABLE_COMPACT_CARD=1 must suppress sendMessage');
+    assert.equal(disabledTurn, undefined, 'EGG_DISABLE_COMPACT_CARD=1 must suppress before_agent_start card');
+
+    // 12. `egg_observe(retract)` emits RetractArtifact + cleans interfaces.json and harnesses.json
+    await call(tools, idleCtx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'bench_harness_v1',
+      reason: 'superseded by v2 harness',
+    });
+    harnesses = JSON.parse(readFileSync(harnessesFile, 'utf8'));
+    assert.ok(!('bench_harness_v1' in harnesses), 'retract must clean harnesses.json');
+
+    await call(tools, idleCtx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'shared_core_v1',
+      reason: 'retracted for redesign',
+    });
+    const ifacesAfterRetract = JSON.parse(readFileSync(interfacesFile, 'utf8'));
+    assert.ok(!('shared_core_v1' in ifacesAfterRetract), 'retract must clean interfaces.json');
+
+    // 13. `egg_close(close_choice)` prunes choice contenders + exclusive leaves
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'beta_v1',
+      author: 'builder',
+      dom: 'Unit',
+      cod: 'Final',
+      implements: 'spec:arch_v2__beta',
+    });
+    await call(tools, idleCtx, 'egg_verify', { action: 'pass_both', art_id: 'beta_v1', actor: 'critic' });
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'beta_v1',
+      metric: 'tests_passed',
+      lo: 10,
+      hi: 10,
+      actor: 'critic',
+    });
+    await call(tools, idleCtx, 'egg_close', { action: 'close_choice', choice: 'arch_v2' });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok(!Object.keys(handles).some((k) => k.startsWith('contender:arch_v2:')), 'close_choice must prune choice contender handles');
+    assert.ok(!('leaf:alpha_s2' in handles), 'close_choice must prune exclusive leaf handles');
+
+    // 14. `egg_plan(supersede_plan)` emits SupersedePlan + prunes old plan handles
+    await call(tools, idleCtx, 'egg_plan', {
+      action: 'supersede_plan',
+      old_plan_id: 'plan_v2',
+      new_plan_id: 'plan_v3',
+    });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.equal(handles._active_plan, 'plan_v3');
+    assert.ok(!('want_dep:best_arch' in handles), 'supersede_plan must prune old plan_v2 handles');
+
+    console.log('PASS [Suite 5]: v6 upgrades (handle pruning, non-starving next-step, post-compact state card, reject spill, oracle gate, size advisory, topic/exports/egg_interfaces, retract, supersede_plan)');
+  } finally {
+    delete process.env.EGG_DISABLE_COMPACT_CARD;
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// Suite 6: Self-Contained q-fleet-egg 235-Event Replay + Zero Handle Starvation
+// ============================================================================
+async function testQFleetReplayHandlesZeroStarvation() {
+  const qFleetFixturePath = path.resolve(EXT_DIR, '../../tests/fixtures/q_fleet_235.jsonl');
+  assert.ok(existsSync(qFleetFixturePath), `missing self-contained fixture: ${qFleetFixturePath}`);
+
+  const allLines = readFileSync(qFleetFixturePath, 'utf8')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  assert.equal(allLines.length, 235, `expected 235 events in q_fleet_235.jsonl, got ${allLines.length}`);
+
+  const realisticHandles = {
+    'explore:spread_algorithm': { goal: { Explore: 'spread_algorithm' }, topic: 'spread_algorithm' },
+    'explore:live_control_plane': { goal: { Explore: 'live_control_plane' }, topic: 'live_control_plane' },
+    'explore:honest_integration': { goal: { Explore: 'honest_integration' }, topic: 'honest_integration' },
+    'contender:fleet_arch:cp_dp_scheduler': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_arch__cp_dp_scheduler' } },
+      implements: 'spec:fleet_arch__cp_dp_scheduler',
+      dom: 'Unit',
+      cod: 'FleetSystem',
+      staged: true,
+    },
+    'contender:fleet_arch:native_plugin': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_arch__native_plugin' } },
+      implements: 'spec:fleet_arch__native_plugin',
+      dom: 'Unit',
+      cod: 'FleetSystem',
+      staged: true,
+    },
+    'contender:fleet_arch:sidecar_proxy': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_arch__sidecar_proxy' } },
+      implements: 'spec:fleet_arch__sidecar_proxy',
+      dom: 'Unit',
+      cod: 'FleetSystem',
+      staged: true,
+    },
+    'leaf:fleet_control_plane': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_control_plane' } },
+      implements: 'spec:fleet_control_plane',
+      dom: 'Unit',
+      cod: 'ControlPlane',
+    },
+    'leaf:streaming_admission_plane': {
+      goal: { RefineTerm: { SpecAtom: 'streaming_admission_plane' } },
+      implements: 'spec:streaming_admission_plane',
+      dom: 'ControlPlane',
+      cod: 'AdmissionPlane',
+    },
+    'leaf:litellm_bridge': {
+      goal: { RefineTerm: { SpecAtom: 'litellm_bridge' } },
+      implements: 'spec:litellm_bridge',
+      dom: 'AdmissionPlane',
+      cod: 'FleetSystem',
+    },
+    'leaf:mock_fleet': {
+      goal: { RefineTerm: { SpecAtom: 'mock_fleet' } },
+      implements: 'spec:mock_fleet',
+      dom: 'Unit',
+      cod: 'MockFleet',
+    },
+    'leaf:fleet_poller': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_poller' } },
+      implements: 'spec:fleet_poller',
+      dom: 'MockFleet',
+      cod: 'FleetSnapshot',
+    },
+    'leaf:fleet_policy': {
+      goal: { RefineTerm: { SpecAtom: 'fleet_policy' } },
+      implements: 'spec:fleet_policy',
+      dom: 'FleetSnapshot',
+      cod: 'RoutingPolicy',
+    },
+    'leaf:plugin_admission': {
+      goal: { RefineTerm: { SpecAtom: 'plugin_admission' } },
+      implements: 'spec:plugin_admission',
+      dom: 'RoutingPolicy',
+      cod: 'FleetSystem',
+    },
+  };
+  const handleCount = Object.keys(realisticHandles).filter((k) => !k.startsWith('_')).length;
+  assert.ok(handleCount >= 10, `expected 10+ realistic handles, got ${handleCount}`);
+
+  const checkpoints = [140, 156, 187, 213, 214, 235];
+  let handlesStarved = 0;
+  let leavesStarved = 0;
+  let integrateStarved = 0;
+  let maxLen = 0;
+
+  for (const k of checkpoints) {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), `egg-mind-pi-qfleet-k${k}-`));
+    try {
+      const memDir = path.join(tmpRoot, '.egg-memory');
+      mkdirSync(memDir, { recursive: true });
+      writeFileSync(path.join(memDir, 'state.jsonl'), `${allLines.slice(0, k).join('\n')}\n`, 'utf8');
+      writeFileSync(path.join(memDir, 'handles.json'), JSON.stringify(realisticHandles, null, 2), 'utf8');
+
+      const { pi, tools } = makeMockPi();
+      const ctx = { cwd: tmpRoot, hasUI: false };
+      pi._handlers.get('session_start')?.({}, ctx);
+
+      // Production 1500-char budget call
+      const snap = await call(tools, ctx, 'egg_next_step');
+      assert.ok(snap.length <= 1500, `k=${k}: egg_next_step exceeded 1500 chars (${snap.length})`);
+      if (snap.length > maxLen) maxLen = snap.length;
+
+      if (!/## Lease Handles \(for egg_lease target\)/.test(snap)) {
+        handlesStarved += 1;
+      }
+      // At all 6 checkpoints (140, 156, 187, 213, 214, 235) leaves are active; at 187, 213, 214, 235 integrate is active
+      if (!/^- leaves\s*:/m.test(snap)) {
+        leavesStarved += 1;
+      }
+      if ([187, 213, 214, 235].includes(k) && !/^- integrate\s*:/m.test(snap)) {
+        integrateStarved += 1;
+      }
+
+      if (k === 187) {
+        // Verify SLA failures are surfaced directly inside the 1,500-char snapshot at checkpoint 187
+        assert.match(snap, /## SLAs/, 'k=187: expected ## SLAs in 1500-char snapshot');
+        assert.match(snap, /FAIL /, 'k=187: expected SLA FAIL entries in 1500-char snapshot at checkpoint 187');
+      }
+      if (k === 213) {
+        assert.match(snap, /\[sig-mismatch\]/, 'k=213: expected [sig-mismatch] surfaced in 1500-char snapshot');
+      }
+      if (k === 214) {
+        assert.match(snap, /## Protocol Errors/, 'k=214: expected ## Protocol Errors in 1500-char snapshot');
+        assert.match(snap, /\[inactive-goal-lease\]/, 'k=214: expected [inactive-goal-lease] proto-error at checkpoint 214');
+      }
+    } finally {
+      clearSubzeroEnv();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  assert.equal(handlesStarved, 0, `Lease Handles starved at ${handlesStarved} checkpoints`);
+  assert.equal(leavesStarved, 0, `- leaves starved at ${leavesStarved} checkpoints`);
+  assert.equal(integrateStarved, 0, `- integrate starved at ${integrateStarved} checkpoints`);
+  console.log(
+    `PASS [Suite 6]: q_fleet_235.jsonl checkpoints [${checkpoints.join(', ')}] with ${handleCount} handles -> 0% Lease Handles / leaves / integrate starvation (max ${maxLen}/1500 chars), proto-error@214 & SLA FAIL@187 verified`
+  );
+}
+
+await testV4Compatibility();
+await testDivideAndConquer();
+await testValidationAndAndCombinator();
+await testV51DogfoodRegressions();
+await testV6Upgrades();
+await testQFleetReplayHandlesZeroStarvation();
+console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');

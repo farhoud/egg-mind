@@ -1,0 +1,30 @@
+# .agents/subzero.yaml (project-level swarm roles)
+# pi's `--tools` filters extension tools too, enforcing strict role separation:
+#   - explorer : read-only research, cannot verify or edit code
+#   - builder  : isolated git worktree, can decompose specs, read proven interfaces, and submit drafts/code; CANNOT call egg_verify
+#   - critic   : read-only audit + tests, can read proven interfaces and verify/score/flag flaws (SUBZERO_AGENT_NAME=critic != builder)
+#
+# Timeout notes: adjust or omit `timeout` for slower local LLMs (or raise to 1800+ for large builds).
+
+agents:
+  explorer:
+    description: Read-only EDA and architecture researcher; proposes hypotheses and designs in egg-mind memory.
+    extensions: [egg-mind]
+    tools: [read, bash, egg_next_step, egg_submit, egg_observe]
+    # timeout: 300   # optional; raise or omit for slower local LLMs
+    tier: small
+
+  builder:
+    description: Implements specs in an isolated git worktree, decomposes oversized specs into leaf stages, reads proven interfaces, and runs unit tests before submitting artifacts.
+    workspace: worktree
+    extensions: [egg-mind]
+    tools: [read, edit, write, bash, egg_next_step, egg_submit, egg_observe, egg_decompose, egg_interfaces]
+    # timeout: 900   # optional; raise or omit for slower local LLMs
+    tier: medium
+
+  critic:
+    description: Independent reviewer and benchmark evaluator; inspects proven interfaces, runs tests, scores SLAs, and verifies or flags flaws.
+    extensions: [egg-mind]
+    tools: [read, bash, egg_next_step, egg_verify, egg_observe, egg_interfaces]
+    # timeout: 600   # optional; raise or omit for slower local LLMs
+    tier: medium
