@@ -18,20 +18,19 @@ egg-mind/
 ├── Cargo.toml
 ├── README.md
 ├── kernel/
-│   ├── core.egg                  # Planes 1–3: Trust/taint, typed refinement e-graph, HTN & OpenBestOf
-│   └── extensions.egg            # Planes 4–7 + v6: Protocol, patch/sheaf, K-semiring, liquid SLAs, D&C, plan reachability
+│   └── egg_mind.egg              # Unified v6 kernel: Planes 1–7, Plane 7b reachability/inactive, Plane 6c hazards
 ├── src/
 │   ├── lib.rs                    # Public crate root & re-exports
 │   ├── types.rs                  # Core domain enums, TyExpr, TermExpr, Pred, DSL parser
-│   ├── base.rs                   # Base event log state & core goal/artifact structures
-│   ├── engine.rs                 # Full engine: events, typed interning, stratified tick(), CostModel, budgeted render_compact
+│   ├── base.rs                   # Shared event/state schema & core goal/artifact structures
+│   ├── engine.rs                 # Primary engine: EggMind, EggEvent, EggSnapshot, typed interning, stratified tick(), CostModel, render_compact
 │   └── bin/
 │       └── egg_mind.rs           # Production `egg_mind` CLI binary
 ├── tests/
-│   ├── core_suite.rs             # Planes 1–3 core trust, typing, epistemics & HTN/OpenBestOf suite
-│   ├── v5_planes_suite.rs        # Planes 4–6 protocol, patch/sheaf, K-semiring, liquid SLA & dogfood suite
-│   ├── divide_conquer_suite.rs   # Plane 7 DecomposeSpec, leaf frontier & CostModel suite
-│   ├── replay_and_v6_suite.rs    # v6 Cycle Algebra, budgeted render_compact & 235-prefix replay suite
+│   ├── trust_and_refinement.rs   # Planes 1–3: trust/taint, typed refinement e-graph, epistemics & HTN/OpenBestOf
+│   ├── protocol_and_sheaf.rs     # Planes 4–6: protocol/slots, patch/sheaf, K-semiring, liquid SLAs & hazards
+│   ├── divide_conquer.rs         # Plane 7: DecomposeSpec, leaf/integrate frontiers & CostModel
+│   ├── cycles_and_replay.rs      # v6 Cycle Algebra, Plane 7b reachability, budgeted render_compact & 235-prefix replay
 │   └── fixtures/
 │       └── q_fleet_235.jsonl     # Real 235-event multi-day swarm replay fixture
 ├── extensions/

@@ -1,6 +1,6 @@
 # The Egg Mind v6 Olog (Ontology + Algebra)
 
-> **What this document is:** The formal and engineering specification of the **Egg Mind (v6)** working-memory calculus — implemented in Rust + `egglog 3.0.0` across [`kernel/core.egg`](../kernel/core.egg), [`kernel/extensions.egg`](../kernel/extensions.egg), and [`src/engine.rs`](../src/engine.rs).
+> **What this document is:** The formal and engineering specification of the **Egg Mind (v6)** working-memory calculus — implemented in Rust + `egglog 3.0.0` across the single unified kernel [`kernel/egg_mind.egg`](../kernel/egg_mind.egg) and [`src/engine.rs`](../src/engine.rs) (`EggMind`, `EggEvent`, `EggSnapshot`).
 >
 > An **Olog** (*Ontology Log*) fuses two halves into one executable calculus:
 > 1. **Ontology** — the typed sorts (objects) and relations (arrows/facts) describing agents, artifacts, contracts, interfaces, worktrees, proofs, and goals.
@@ -23,7 +23,7 @@ flowchart TD
     P6 -->|"sla-infeasible raises epistemic-bad"| P2
     P2 -->|"RefineTerm / RequireTerm / WantDepTerm"| P3["Plane 3: Dynamic Coordination (HTN & OpenBestOf)"]
     P7 -->|"active-term, pending-verify filter, leaves, integrate"| P3
-    P3 --> Reach["v6 Plan Reachability (v5_plan_reach / v5_inactive)"]
+    P3 --> Reach["Plane 7b: Cycle Reachability & Inactive Detection (plan_reach / inactive)"]
     Reach -->|"inactive-goal-lease / inactive-spec-submit"| P4
     P3 -->|"Frontier + Hazards Bitmask"| Snap["Budgeted Galois-Sound Snapshot (<= 1500 chars)"]
     Cyc -->|"Proven Interface Map"| Snap
@@ -83,7 +83,7 @@ erDiagram
 | **Patch/Sheaf (Plane 5)** | `art-hunk`, `merge-pair`, `worktree-section` | `patch-conflict`, `gluing-obstruction`, `merge-ready`, `merge-blocked` |
 | **Semiring & Liquid (Plane 6)** | `art-conf`, `t-lat`/`t-mem`/`t-tput` (`lo`/`hi`), `liquid-sla` | `prov(Term)`, `k-tier`, `k-conf`, `term-prov-zero`, `sla-infeasible`, `liquid-subty-ok`, `choice-blocked`, `session-hazards` |
 | **Divide & Conquer (Plane 7)** | `spec-decomposed(spec_name, body)` | `term-is-composite`, `term-is-atomic`, `term-unleased`, `term-no-pending-verify`, `active-term`, `frontier-refine-leaf`, `frontier-integrate`, `undecomposed-contender` |
-| **v6 Cycle & Interfaces** | `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` | `plan-goal` (`v5_plan_reach`), `inactive-goal`, `inactive-term` (`v5_inactive`), `proven_interfaces` (`InterfaceCard` map keyed by `spec_name`) |
+| **v6 Cycle & Interfaces (Plane 7b)** | `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` | `plan-goal` (`plan_reach`), `inactive-goal`, `inactive-term` (`inactive`), `proven_interfaces` (`InterfaceCard` map keyed by `spec_name`) |
 
 ---
 
@@ -135,7 +135,7 @@ erDiagram
 - **Deterministic `OpenBestOf` settlement:** Scores settled contenders conservatively (`perf-lo` for `Max`, `-perf-hi` for `Min`), tie-broken deterministically by `artifact-rank`, and binds `selected-winner(slot, win_art)` once `choice-closed` and no active contenders remain (`(choice-state & 3) == 1`).
 - **Canonical e-class leasing:** Workers lease `Goal` e-classes (`worker-goal(w, g)`). Equivalent goals collide automatically (`lease-conflict`); workers on `$DONE` or `$DEAD` goals become `worker-orphaned`.
 
-### Plane 4 — Static Pre-Spawn Protocol, Slot & Reachability Verification (`v5_proto`, `v5_proto_strat`, `v5_plan_reach`, `v5_inactive`)
+### Plane 4 — Static Pre-Spawn Protocol, Slot & Reachability Verification (`proto`, `proto_strat`; Plane 7b `plan_reach`, `inactive`)
 
 - **Slot-binding check:** Automatically checks `WantDepTerm(_, slot)` against all `OpenBestOf(_, _, slot, _)` at `t = 0` -> `proto-error("slot-mismatch", ...)`.
 - **Explicit choreography checks:**
@@ -143,15 +143,15 @@ erDiagram
   - Branch observation divergence on non-participating role -> `unprojectable-branch`
   - Transitive wait cycle `proto-wait-reach(pid, a, a)` -> `deadlock` (never confuses normal sequential round-trips)
   - Reaching `proto-ends` without `pass_mech` -> `missing-pass`
-- **v6 Plan Reachability & Inactive-Goal Detection (`v5_plan_reach` + `v5_inactive`):**
-  - `v5_plan_reach` traverses all goals structurally reachable from `root-goal` through `GAnd`, `GOr`, `Fallback`, `Then`, valid `refines`, and valid `candidate` edges into `plan-goal(g)`.
-  - Any `plan-goal(g)` that is NOT `active(g)` and neither `$DONE` nor `$DEAD` is stratified into `inactive-goal(g)`, and `v5_inactive` propagates `inactive-term(t)` recursively down `RefineTerm`/`RequireTerm`/`WantDepTerm` and `Compose`/`And`/`App`.
+- **Plane 7b: Cycle Reachability & Inactive-Goal Detection (`plan_reach` + `inactive`):**
+  - `plan_reach` traverses all goals structurally reachable from `root-goal` through `GAnd`, `GOr`, `Fallback`, `Then`, valid `refines`, and valid `candidate` edges into `plan-goal(g)`.
+  - Any `plan-goal(g)` that is NOT `active(g)` and neither `$DONE` nor `$DEAD` is stratified into `inactive-goal(g)`, and `inactive` propagates `inactive-term(t)` recursively down `RefineTerm`/`RequireTerm`/`WantDepTerm` and `Compose`/`And`/`App`.
   - **Loud `proto-error` on dead-zone work (Phase 5c):**
     - `inactive-goal-lease`: emitted whenever a worker holds a lease on a non-`$DONE`/non-`$DEAD` goal and is not `worker-live` (e.g., leasing a `Then`-gated spec behind an unfinished `Explore` or retired plan).
     - `inactive-spec-submit`: emitted whenever a valid, non-stale artifact `implements` a term in `inactive-term` that is not in `active-term`.
   - Both set Hazard Bit 4 (`16`) so deadlocked cycles are caught immediately at `t = 0` instead of running blind.
 
-### Plane 5 — Patch Commutation & Sheaf Multi-Worktree Gluing (`v5_patch_sheaf`, `v5_merge_strat`)
+### Plane 5 — Patch Commutation & Sheaf Multi-Worktree Gluing (`patch_sheaf`, `merge_strat`)
 
 - Auto-discovers `merge-pair(a1, a2)` whenever an integrating artifact `uses` two distinct artifacts (plus explicit `DeclareMergePair`).
 - **Idempotence:** `merge-pair(a, a)` is always `patch-merge-clean` and `sheaf-glued`.
@@ -159,7 +159,7 @@ erDiagram
 - **Sheaf gluing obstruction:** Disagreement on `worktree-section(a, region, key, val)` across a merge pair emits `gluing-obstruction`.
 - **Automatic gating:** Any integrating artifact blindly merging conflicted or sheaf-obstructed parents is **tainted before Phase 2 stratification**, blocking premature `$DONE`.
 
-### Plane 6 — Conservative K-Semiring, Compositional Liquid SLAs & Galois Hazards (`v5_semiring`, `v5_liquid`, `v5_hazards`)
+### Plane 6 — Conservative K-Semiring, Compositional Liquid SLAs & Plane 6c Galois Hazards (`semiring`, `liquid`, `hazards`)
 
 - **Conservative idempotent provenance semiring** `([0, 1], max, min, 0, 1)`:
   - `KAdd` merges alternative paths via `(max tier, max conf)` — zero noisy-OR correlation inflation.
@@ -169,7 +169,7 @@ erDiagram
   - `Compose(a, b)`: latency adds (`+`), memory takes `max`, throughput takes `min`.
   - `And(a, b)`: latency takes `max`, memory adds (`+`), throughput takes `min`.
   - Pre-test rejection: if best-case interval violates `liquid-sla(t, max_lat, max_mem, min_tput)`, immediately emits `sla-infeasible` and sets `epistemic-bad(t) = 1`.
-- **Galois-sound hazard bitmask (`session-hazards(0)` with `:merge |`):**
+- **Plane 6c Galois-sound hazard bitmask (`hazards`, `session-hazards(0)` with `:merge |`):**
 
 | Bit | Mask | Hazard Class | Guaranteed Rendered Before Truncation |
 |---|---|---|---|
@@ -180,7 +180,7 @@ erDiagram
 | 4 | `16` (`0b010000`) | Static `proto-error` (`slot-mismatch`, `role-violation`, `deadlock`, `unprojectable-branch`, `missing-pass`, `inactive-goal-lease`, `inactive-spec-submit`) | Yes (`## Protocol Errors`) |
 | 5 | `32` (`0b100000`) | `choice-blocked` (closed choice waiting on active contenders) | Yes (`## Blocked Closed Choices`) |
 
-### Plane 7 — Algebraic Divide-and-Conquer (`v5_decompose`, `v5_dc_frontier`)
+### Plane 7 — Algebraic Divide-and-Conquer (`decompose`, `dc_frontier`)
 
 - **Type-safe mid-run splitting (`DecomposeSpec`):**
   - Validated at ingest: target `spec_name` and all child `SpecAtom`s must be defined; direct and transitive cycles are rejected.
@@ -213,7 +213,7 @@ erDiagram
 ## 4. Core Soundness Invariants
 
 1. **No self-verification:** Neither `artifact-verified`, `explore-verified`, nor `eval-perf` can ever be earned when `actor == author`.
-2. **Type-safety before union:** Every `union` on `Term` (`verify`, `algebra`, `v5_decompose`) checks `dom`/`cod` compatibility first; `:no-merge` guarantees mismatched types can never collapse silently.
+2. **Type-safety before union:** Every `union` on `Term` (`verify`, `algebra`, `decompose`) checks `dom`/`cod` compatibility first; `:no-merge` guarantees mismatched types can never collapse silently.
 3. **Conservative scoring & provenance:** `OpenBestOf` scores worst-case guaranteed bounds (`perf-lo` for `Max`, `perf-hi` for `Min`); the `K`-semiring uses idempotent `max`/`min` so duplicate correlated evidence never inflates confidence.
 4. **Galois-sound budgeted compression:** `render_compact(max_chars)` enforces `(rendered_mask & session_hazards) == session_hazards` (debug-asserted in `egg_mind next-step`), emits all hard blockers before frontier details, caps noisy sections, and truncates strictly on UTF-8 char boundaries.
 5. **Atomic persistence:** `append_batch_jsonl` acquires an OS exclusive file lock (`state.jsonl.lock`) once, validates every event in memory before flushing a single byte, and rejects invalid batches with zero log corruption.
@@ -226,13 +226,13 @@ erDiagram
 ```mermaid
 flowchart LR
     P0["Phase 0: Typed Interning (skips superseded plans & retracted impl/sigs)"]
-    P1["Phase 1: v5_proto -> v5_patch_sheaf -> taint"]
+    P1["Phase 1: proto -> patch_sheaf -> taint"]
     P2["Phase 2: Rust Stratification (slot-unbound, merge-clean, valid-artifact, not-stale)"]
-    P3["Phase 3: v5_proto_strat, v5_merge_strat, trust, repeat 6 (typing, v5_decompose, algebra, verify, epistemic, peval, lattice, v5_liquid, v5_semiring), planning"]
+    P3["Phase 3: proto_strat, merge_strat, trust, repeat 6 (typing, decompose, algebra, verify, epistemic, peval, lattice, liquid, semiring), planning"]
     P3b["Phase 3b: Rust Stratification (artifact-unverified, artifact-not-rejected)"]
     P45["Phase 4-5: Loop <=8 (reduce -> rollup -> close) + final reduce"]
-    P5b["Phase 5b: Rust Stratification (goal-unleased, htn-open, term-is-atomic, term-unleased, term-no-pending-verify) -> rollup, frontier, v5_dc_frontier, v5_plan_reach"]
-    P5c["Phase 5c: Inactive Stratification (inactive-goal -> v5_inactive -> inactive-goal-lease / inactive-spec-submit) -> v5_hazards"]
+    P5b["Phase 5b: Rust Stratification (goal-unleased, htn-open, term-is-atomic, term-unleased, term-no-pending-verify) -> rollup, frontier, dc_frontier, plan_reach"]
+    P5c["Phase 5c: Inactive Stratification (inactive-goal -> inactive -> inactive-goal-lease / inactive-spec-submit) -> hazards"]
     P6["Phase 6: Typed Extraction (DecomposedAwareCostModel + Blocked-Choice Diagnostics + Proven Interfaces)"]
 
     P0 --> P1 --> P2 --> P3 --> P3b --> P45 --> P5b --> P5c --> P6
@@ -250,7 +250,7 @@ DecomposeSpec("fleet_arch__fleet_b", Compose(mock_fleet, Compose(b_telem, b_rout
 DecomposeSpec("fleet_arch__fleet_c", Compose(mock_fleet, Compose(c_telem, c_router)))
 ```
 
-1. **Initial frontier (`v5_dc_frontier`):** `active-term` descends all 3 contenders and emits `leaves = {"spec:mock_fleet", "spec:a_telem", ...}`.
+1. **Initial frontier (`dc_frontier`):** `active-term` descends all 3 contenders and emits `leaves = {"spec:mock_fleet", "spec:a_telem", ...}`.
 2. **One builder leases `leaf:mock_fleet`:** `spec:mock_fleet` drops out of `leaves` while other leaves stay open for parallel workers.
 3. **Builder submits `mock_fleet_r2` (`implements: "spec:mock_fleet"`, `exports: [...]`):** `term-no-pending-verify` excludes `spec:mock_fleet` from `leaves`, and `frontier-verify` fires immediately (`[needs: mech+critic]`).
 4. **Critic passes `mech + critic` (`critic != builder`):**

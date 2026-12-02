@@ -22,9 +22,9 @@ flowchart TB
 
     subgraph L1["Layer 1: Rust + egglog 3.0.0 Engine (src/ + kernel/)"]
         CLI["src/bin/egg_mind.rs (CLI)"]
-        Eng["src/engine.rs (Typed Interning, Stratified tick, CostModel, render_compact)"]
-        Base["src/base.rs & src/types.rs (Event State & DSL)"]
-        K["kernel/core.egg + kernel/extensions.egg"]
+        Eng["src/engine.rs (EggMind, EggEvent, EggSnapshot, tick, CostModel, render_compact)"]
+        Base["src/base.rs & src/types.rs (Shared Event/State Schema & DSL)"]
+        K["kernel/egg_mind.egg (Unified Planes 1-7 + 7b + 6c Kernel)"]
         Store["OS-Locked .egg-memory/state.jsonl (+ state.jsonl.lock)"]
         CLI --> Eng
         Eng --> Base
@@ -46,10 +46,9 @@ The engine compiles an append-only event log into an in-memory `egglog 3.0.0` e-
 
 ### File Responsibilities
 
-- **[`kernel/core.egg`](../kernel/core.egg):** Planes 1–3 — earned trust lattice (`0`/`1`/`2`), facet-scoped taint & staleness, functorial `:no-merge` typing, bounded categorical/refinement rewrites, interval epistemics, partial evaluation, HTN & `OpenBestOf` goal combinators, and canonical leasing.
-- **[`kernel/extensions.egg`](../kernel/extensions.egg):** Planes 4–7 + v6 — static choreography & slot checks, patch hunk commutation & sheaf gluing, conservative `(max, min)` K-semiring, compositional liquid interval SLAs, algebraic divide-and-conquer (`DecomposeSpec`, `active-term`, `term-no-pending-verify`), plan reachability (`v5_plan_reach`, `v5_inactive`), draft-inclusive `perf-sla-failed`, and the 6-bit `session-hazards` bitmask.
-- **[`src/types.rs`](../src/types.rs) & [`src/base.rs`](../src/base.rs):** Shared enums (`CheckKind`, `Dir`, `Pred`, `RootStatus`), `TyExpr`, `TermExpr`, the Term DSL parser, and the base event-sourced domain model (`UnifiedEvent`, `UnifiedGoal`, `UnifiedArtifact`, `UnifiedMemory`).
-- **[`src/engine.rs`](../src/engine.rs):** Full engine (`EggEvent`, `EggMind`, `EggSnapshot`, `InterfaceCard`), OS-locked atomic JSONL persistence, zero-string-escaping typed interning, stratified fixed-point orchestration, `DecomposedAwareCostModel`, and budgeted `render_compact(max_chars)`.
+- **[`kernel/egg_mind.egg`](../kernel/egg_mind.egg):** Single unified v6 `egglog` kernel spanning Planes 1–7, Plane 7b Cycle Reachability & Inactive Detection (`plan_reach`, `inactive`), and Plane 6c Galois Hazards (`hazards`) — earned trust lattice (`0`/`1`/`2`), facet-scoped taint & staleness, functorial `:no-merge` typing, bounded categorical/refinement rewrites, interval epistemics, partial evaluation, HTN & `OpenBestOf` goal combinators, canonical leasing, static choreography & slot checks (`proto`, `proto_strat`), patch hunk commutation & sheaf gluing (`patch_sheaf`, `merge_strat`), conservative `(max, min)` K-semiring (`semiring`), compositional liquid interval SLAs (`liquid`), algebraic divide-and-conquer (`decompose`, `dc_frontier`), draft-inclusive `perf-sla-failed`, and the 6-bit `session-hazards` bitmask.
+- **[`src/types.rs`](../src/types.rs) & [`src/base.rs`](../src/base.rs):** Shared domain enums (`CheckKind`, `Dir`, `Pred`, `RootStatus`), `TyExpr`, `TermExpr`, the Term DSL parser (`src/types.rs`), and the shared event/state schema & core goal/artifact structures (`src/base.rs`) — with zero redundant v4 runner.
+- **[`src/engine.rs`](../src/engine.rs):** Primary engine (`EggMind`, `EggEvent`, `EggSnapshot`, `InterfaceCard`), OS-locked atomic JSONL persistence, zero-string-escaping typed interning, stratified fixed-point orchestration against `kernel/egg_mind.egg`, `DecomposedAwareCostModel`, and budgeted `render_compact(max_chars)`.
 - **[`src/bin/egg_mind.rs`](../src/bin/egg_mind.rs):** Thin CLI entrypoint exposing all commands (`init`, `define-spec`, `decompose-spec`, `watch`, `set-sla`, `append`, `append-batch`, `next-step`, `interfaces`, `tick`, `schema`, `help`).
 
 ### Core Engine Mechanisms

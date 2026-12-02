@@ -22,12 +22,12 @@ egg_mind <help [cmd] | schema [event]>
 | `decompose-spec` | `<spec_name> <term_dsl>` | Atomically validates (defined specs, acyclicity) and appends `DecomposeSpec`. |
 | `watch` | `<name> <term_expr>` | Registers a named watched term (`WatchTerm`) for extraction and K-semiring provenance reporting. |
 | `set-sla` | `<metric> <min_lo> <max_hi>` | Registers a hard performance SLA interval (`SetSla`) with `f64` bounds. |
-| `append` | `'<json_event>'` | Acquires an OS exclusive lock, validates one V4/V5/V6 event in memory, and appends it atomically. |
+| `append` | `'<json_event>'` | Acquires an OS exclusive lock, validates one `EggEvent` in memory, and appends it atomically. |
 | `append-batch` | `'<json_array>'` | Acquires the OS lock **once**, validates every event in order in memory, and flushes all lines atomically (or rejects the entire batch with zero writes). |
 | `next-step` | `[max_chars]` | Loads `<log.jsonl>`, runs `tick()`, renders a budgeted Galois-sound snapshot (default `max_chars=1500`), and debug-asserts `(rendered_mask & session_hazards) == session_hazards`. |
 | `interfaces` | `[--compact]` | Prints proven, non-stale, non-retracted `InterfaceCard` entries as pretty JSON (default) or compact markdown lines (`--compact`). |
 | `tick` | *(none)* | Runs `tick()` and dumps the complete `EggSnapshot` JSON (all frontier sets, hazards, SLAs, leases, provenance, interfaces, and `elapsed_ms`). |
-| `schema` | `[event]` | Prints JSON shapes for all V4/V5/V6 events (or filters case-insensitively by substring, e.g. `egg_mind schema supersede`). Also accepts `--schema`. |
+| `schema` | `[event]` | Prints JSON shapes for all `EggEvent` variants (or filters case-insensitively by substring, e.g. `egg_mind schema supersede`). Also accepts `--schema`. |
 | `help` | `[cmd]` | Prints general usage or focused help (`append`, `append-batch`, `next-step`, `interfaces`). Also accepts `-h` / `--help`. |
 
 ### Term & Type DSL Syntax
@@ -46,10 +46,10 @@ Used by `decompose-spec`, `watch`, and Pi tools (`egg_plan_workflow`, `egg_add_c
 
 ### Core Event JSON Shapes (`egg_mind schema`)
 
-Run `egg_mind schema [filter]` at any time to inspect exact schemas. Highlights include:
-- **Core:** `Init`, `DefineSpec`, `WatchTerm`, `SetSla`, `RegisterArtifact`, `RecordCheckPass`, `RecordEvalPerf`, `RejectReview`, `RecordExploreDone`, `SupersedeArtifact`, `AddRefinement`, `AddCandidate`, `CloseHtn`, `CloseChoice`, `CapBranch`, `UncapBranch`, `AssignWorker`, `ReleaseWorker`, `FlagFlaw`, `RecordEvidence`.
-- **Planes 4–7:** `ProtoStep`, `ProtoBranchProj`, `ProtoWait`, `ProtoEnd`, `RegisterHunk`, `DeclareMergePair`, `AssertSection`, `SetArtConfidence`, `SetTermBounds`, `SetLiquidSla`, `DecomposeSpec`.
-- **v6 Cycle & Interfaces:** `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface`.
+Run `egg_mind schema [filter]` at any time to inspect exact `EggEvent` JSON schemas. Highlights include:
+- **Planes 1–3 (Trust, Refinement & Coordination):** `Init`, `DefineSpec`, `WatchTerm`, `SetSla`, `RegisterArtifact`, `RecordCheckPass`, `RecordEvalPerf`, `RejectReview`, `RecordExploreDone`, `SupersedeArtifact`, `AddRefinement`, `AddCandidate`, `CloseHtn`, `CloseChoice`, `CapBranch`, `UncapBranch`, `AssignWorker`, `ReleaseWorker`, `FlagFlaw`, `RecordEvidence`.
+- **Planes 4–7 (Protocol, Sheaf, Semiring, Liquid SLAs & D&C):** `ProtoStep`, `ProtoBranchProj`, `ProtoWait`, `ProtoEnd`, `RegisterHunk`, `DeclareMergePair`, `AssertSection`, `SetArtConfidence`, `SetTermBounds`, `SetLiquidSla`, `DecomposeSpec`.
+- **v6 Cycle Algebra & Interfaces:** `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface`.
 
 ---
 

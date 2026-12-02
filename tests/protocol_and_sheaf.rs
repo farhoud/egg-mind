@@ -1,18 +1,19 @@
-//! Head-to-head controlled dogfood comparison: **v4 (`UnifiedMemory`) vs. v5 (`V5Memory`)**.
+//! Protocol verification, patch commutation, sheaf multi-worktree gluing,
+//! liquid compositional SLAs, conservative provenance semiring `K`, and
+//! Galois-sound hazard diagnostics (Planes 4–6) on [`EggMind`].
 //!
-//! Runs 6 real dogfood scenarios side by side on v4 and v5 to prove concrete improvements:
-//!   1. Pre-spawn protocol & slot-mismatch detection (overnight run catch + Critic edge cases)
-//!   2. Pre-merge Patch commutation & Sheaf boundary gluing (blocks incompatible worktree merges!)
+//! Scenarios:
+//!   1. Pre-spawn protocol & slot-mismatch detection + choreography edge cases
+//!   2. Pre-merge Patch commutation & Sheaf boundary gluing (blocks incompatible merges!)
 //!   3. Compositional Liquid SLA infeasibility across `Compose` & `And` pre-test
 //!   4. Conservative idempotent K-semiring provenance survival (no noisy-OR over-counting!)
-//!   5. Dogfood `CloseChoice` blocked-choice diagnostic + Galois-sound hazard preservation
-//!   6. Full 10-explore -> 3-contender throughput, `append-batch`, `tick_ms`, & snapshot comparison
+//!   5. Blocked-choice diagnostic + Galois-sound hazard preservation + atomic batch I/O benchmark
 
 use std::time::Instant;
 
 use egg_mind::{
-    parse_term, CheckKind, Dir, Pred, RootStatus, TyExpr, UnifiedArtifact, UnifiedEvent,
-    UnifiedGoal, UnifiedMemory, V5Event, V5Memory,
+    parse_term, CheckKind, Dir, EggEvent, EggMind, Pred, RootStatus, TyExpr, UnifiedArtifact,
+    UnifiedEvent, UnifiedGoal,
 };
 
 fn harness_event() -> UnifiedEvent {
@@ -32,9 +33,8 @@ fn harness_event() -> UnifiedEvent {
 
 #[test]
 fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
-    // Overnight run bug: OpenBestOf binds `best_design`, WantDep waits on `integrated`!
-    let mut v4 = UnifiedMemory::new("overnight_bug");
-    let mut v5 = V5Memory::new("overnight_bug");
+    // OpenBestOf binds `best_design`, WantDep waits on `integrated`!
+    let mut mind = EggMind::new("overnight_bug");
 
     let setup = vec![
         harness_event(),
@@ -54,13 +54,12 @@ fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
         },
     ];
     for ev in setup {
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(ev.into()).unwrap();
     }
 
-    // Also verify Critic's fixed edge cases on v5:
+    // Choreography edge cases:
     //  (a) unprojectable branch emits explicit `unprojectable-branch` error
-    v5.apply(V5Event::ProtoBranchProj {
+    mind.apply(EggEvent::ProtoBranchProj {
         pid: "p_bad_branch".into(),
         role: "explorer".into(),
         branch_a_obs: "recv_a".into(),
@@ -68,7 +67,7 @@ fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
     })
     .unwrap();
     //  (b) self-approval role violation + missing PassMech
-    v5.apply(V5Event::ProtoStep {
+    mind.apply(EggEvent::ProtoStep {
         pid: "p_bad_role".into(),
         from_role: "builder".into(),
         to_role: "critic".into(),
@@ -76,25 +75,25 @@ fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
         payload: "art_1".into(),
     })
     .unwrap();
-    v5.apply(V5Event::ProtoEnd {
+    mind.apply(EggEvent::ProtoEnd {
         pid: "p_bad_role".into(),
     })
     .unwrap();
     //  (c) genuine head-of-line wait cycle -> deadlock; sequential protocol -> NO false deadlock!
-    v5.apply(V5Event::ProtoWait {
+    mind.apply(EggEvent::ProtoWait {
         pid: "p_deadlock".into(),
         waiter_role: "builder".into(),
         waited_role: "critic".into(),
     })
     .unwrap();
-    v5.apply(V5Event::ProtoWait {
+    mind.apply(EggEvent::ProtoWait {
         pid: "p_deadlock".into(),
         waiter_role: "critic".into(),
         waited_role: "builder".into(),
     })
     .unwrap();
     // Sequential non-deadlock protocol: A->B then B->A with PassMech
-    v5.apply(V5Event::ProtoStep {
+    mind.apply(EggEvent::ProtoStep {
         pid: "p_seq_ok".into(),
         from_role: "builder".into(),
         to_role: "critic".into(),
@@ -102,7 +101,7 @@ fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
         payload: "v1".into(),
     })
     .unwrap();
-    v5.apply(V5Event::ProtoStep {
+    mind.apply(EggEvent::ProtoStep {
         pid: "p_seq_ok".into(),
         from_role: "critic".into(),
         to_role: "builder".into(),
@@ -110,48 +109,43 @@ fn scenario_1_pre_spawn_slot_mismatch_and_critic_protocol_edge_cases() {
         payload: "v1".into(),
     })
     .unwrap();
-    v5.apply(V5Event::ProtoEnd {
+    mind.apply(EggEvent::ProtoEnd {
         pid: "p_seq_ok".into(),
     })
     .unwrap();
 
-    let s4 = v4.tick().unwrap();
-    let s5 = v5.tick().unwrap();
+    let snap = mind.tick().unwrap();
 
-    // v4: blind to the slot mismatch at t=0 (0 errors reported!)
-    assert!(s4.type_errors.is_empty() && s4.sig_mismatches.is_empty());
-
-    // v5: catches slot-mismatch + all protocol bugs at t=0, with ZERO false positives on `p_seq_ok`!
-    assert!(s5
+    // Catches slot-mismatch + all protocol bugs at t=0, with ZERO false positives on `p_seq_ok`!
+    assert!(snap
         .proto_errors
         .iter()
         .any(|(k, t, _)| k == "slot-mismatch" && t == "integrated"));
-    assert!(s5
+    assert!(snap
         .proto_errors
         .iter()
         .any(|(k, t, _)| k == "unprojectable-branch" && t == "p_bad_branch"));
-    assert!(s5
+    assert!(snap
         .proto_errors
         .iter()
         .any(|(k, t, _)| k == "role-violation" && t == "p_bad_role"));
-    assert!(s5
+    assert!(snap
         .proto_errors
         .iter()
         .any(|(k, t, _)| k == "missing-pass" && t == "p_bad_role"));
-    assert!(s5
+    assert!(snap
         .proto_errors
         .iter()
         .any(|(k, t, _)| k == "deadlock" && t == "p_deadlock"));
-    assert!(!s5.proto_errors.iter().any(|(_, t, _)| t == "p_seq_ok"));
-    assert_ne!(s5.session_hazards & 16, 0);
+    assert!(!snap.proto_errors.iter().any(|(_, t, _)| t == "p_seq_ok"));
+    assert_ne!(snap.session_hazards & 16, 0);
 }
 
 #[test]
 fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
-    // Two worktrees wA and wB pass local tests, touch disjoint hunks in auth.rs,
+    // Two worktrees wt_a and wt_b pass local tests, touch disjoint hunks in auth.rs,
     // BUT disagree on shared boundary `schema.user_id` (`uuid` vs `i64`).
-    let mut v4 = UnifiedMemory::new("merge_idea");
-    let mut v5 = V5Memory::new("merge_idea");
+    let mut mind = EggMind::new("merge_idea");
 
     let common = vec![
         harness_event(),
@@ -217,13 +211,12 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         },
     ];
     for ev in common {
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(ev.into()).unwrap();
     }
 
-    // Attach v5 hunks (disjoint in auth.rs!) + Sheaf sections (disagree on schema.user_id!)
-    // + Critic fix #1 check: self-merge (wt_a, wt_a) is idempotent & merge_ready!
-    v5.apply(V5Event::RegisterHunk {
+    // Attach hunks (disjoint in auth.rs!) + Sheaf sections (disagree on schema.user_id!)
+    // + self-merge (wt_a, wt_a) idempotence check!
+    mind.apply(EggEvent::RegisterHunk {
         art_id: "wt_a".into(),
         file: "auth.rs".into(),
         symbol: "parse_jwt".into(),
@@ -231,7 +224,7 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         end: 30,
     })
     .unwrap();
-    v5.apply(V5Event::RegisterHunk {
+    mind.apply(EggEvent::RegisterHunk {
         art_id: "wt_b".into(),
         file: "auth.rs".into(),
         symbol: "rate_limit".into(),
@@ -239,19 +232,19 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         end: 100,
     })
     .unwrap();
-    v5.apply(V5Event::DeclareMergePair {
+    mind.apply(EggEvent::DeclareMergePair {
         art1: "wt_a".into(),
         art2: "wt_a".into(),
     })
     .unwrap();
-    v5.apply(V5Event::AssertSection {
+    mind.apply(EggEvent::AssertSection {
         art_id: "wt_a".into(),
         region: "schema".into(),
         key: "user_id".into(),
         val: "uuid".into(),
     })
     .unwrap();
-    v5.apply(V5Event::AssertSection {
+    mind.apply(EggEvent::AssertSection {
         art_id: "wt_b".into(),
         region: "schema".into(),
         key: "user_id".into(),
@@ -259,23 +252,19 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
     })
     .unwrap();
 
-    let s4 = v4.tick().unwrap();
-    let s5 = v5.tick().unwrap();
+    let snap = mind.tick().unwrap();
 
-    // v4 blindly accepts `integ_bad` -> Done!
-    assert_eq!(s4.root_status, RootStatus::Done);
-
-    // v5 proves auth.rs hunks don't conflict, catches the Sheaf obstruction,
+    // Proves auth.rs hunks don't conflict, catches the Sheaf obstruction,
     // AUTOMATICALLY taints `integ_bad` inside egglog, and blocks premature Done!
-    assert!(s5.patch_conflicts.is_empty());
-    assert!(s5.merge_ready.contains(&("wt_a".into(), "wt_a".into()))); // self-merge idempotent!
-    assert_eq!(s5.gluing_obstructions.len(), 1);
-    assert!(s5.tainted_all.contains("integ_bad"));
-    assert_eq!(s5.root_status, RootStatus::Active);
-    assert_ne!(s5.session_hazards & 8, 0);
+    assert!(snap.patch_conflicts.is_empty());
+    assert!(snap.merge_ready.contains(&("wt_a".into(), "wt_a".into()))); // self-merge idempotent!
+    assert_eq!(snap.gluing_obstructions.len(), 1);
+    assert!(snap.tainted_all.contains("integ_bad"));
+    assert_eq!(snap.root_status, RootStatus::Active);
+    assert_ne!(snap.session_hazards & 8, 0);
 
     // Now align wt_b_v2 (`user_id = "uuid"`) and integrate cleanly -> merge_ready & Done!
-    v5.apply(
+    mind.apply(
         UnifiedEvent::RegisterArtifact {
             record: UnifiedArtifact {
                 id: "wt_b_v2".into(),
@@ -291,7 +280,7 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         .into(),
     )
     .unwrap();
-    v5.apply(V5Event::RegisterHunk {
+    mind.apply(EggEvent::RegisterHunk {
         art_id: "wt_b_v2".into(),
         file: "auth.rs".into(),
         symbol: "rate_limit".into(),
@@ -299,14 +288,14 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         end: 100,
     })
     .unwrap();
-    v5.apply(V5Event::AssertSection {
+    mind.apply(EggEvent::AssertSection {
         art_id: "wt_b_v2".into(),
         region: "schema".into(),
         key: "user_id".into(),
         val: "uuid".into(),
     })
     .unwrap();
-    v5.apply(
+    mind.apply(
         UnifiedEvent::RegisterArtifact {
             record: UnifiedArtifact {
                 id: "integ_ok".into(),
@@ -322,7 +311,7 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         .into(),
     )
     .unwrap();
-    v5.apply(
+    mind.apply(
         UnifiedEvent::RecordCheckPass {
             art_id: "integ_ok".into(),
             kind: CheckKind::Mech,
@@ -332,7 +321,7 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
         .into(),
     )
     .unwrap();
-    v5.apply(
+    mind.apply(
         UnifiedEvent::RecordCheckPass {
             art_id: "integ_ok".into(),
             kind: CheckKind::Critic,
@@ -343,15 +332,14 @@ fn scenario_2_pre_merge_patch_commutation_and_sheaf_obstruction_gating() {
     )
     .unwrap();
 
-    let s5_ok = v5.tick().unwrap();
-    assert!(s5_ok.merge_ready.contains(&("wt_a".into(), "wt_b_v2".into())));
-    assert_eq!(s5_ok.root_status, RootStatus::Done);
+    let snap_ok = mind.tick().unwrap();
+    assert!(snap_ok.merge_ready.contains(&("wt_a".into(), "wt_b_v2".into())));
+    assert_eq!(snap_ok.root_status, RootStatus::Done);
 }
 
 #[test]
 fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
-    let mut v4 = UnifiedMemory::new("liquid_idea");
-    let mut v5 = V5Memory::new("liquid_idea");
+    let mut mind = EggMind::new("liquid_idea");
 
     let slow_pipe = parse_term("compose(spec:stage_a, spec:stage_b_slow)").unwrap();
     let fast_pipe = parse_term("compose(spec:stage_a, spec:stage_b_fast)").unwrap();
@@ -361,25 +349,29 @@ fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
         ("stage_b_slow", "Mid", "Out"),
         ("stage_b_fast", "Mid", "Out"),
     ] {
-        let ev = UnifiedEvent::DefineSpec {
-            name: n.into(),
-            dom: TyExpr::parse(d),
-            cod: TyExpr::parse(c),
-        };
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(
+            UnifiedEvent::DefineSpec {
+                name: n.into(),
+                dom: TyExpr::parse(d),
+                cod: TyExpr::parse(c),
+            }
+            .into(),
+        )
+        .unwrap();
     }
     for (name, term) in [("slow", slow_pipe.clone()), ("fast", fast_pipe.clone())] {
-        let ev = UnifiedEvent::WatchTerm {
-            name: name.into(),
-            term,
-        };
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(
+            UnifiedEvent::WatchTerm {
+                name: name.into(),
+                term,
+            }
+            .into(),
+        )
+        .unwrap();
     }
 
     // Seed Liquid bounds on leaf specs + target SLA (lat <= 20ms, mem <= 1000, tput >= 100)
-    v5.apply(V5Event::SetTermBounds {
+    mind.apply(EggEvent::SetTermBounds {
         term: parse_term("spec:stage_a").unwrap(),
         lat_lo: 12.0,
         lat_hi: 14.0,
@@ -389,7 +381,7 @@ fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
         tput_hi: 200.0,
     })
     .unwrap();
-    v5.apply(V5Event::SetTermBounds {
+    mind.apply(EggEvent::SetTermBounds {
         term: parse_term("spec:stage_b_slow").unwrap(),
         lat_lo: 9.0,
         lat_hi: 11.0,
@@ -399,7 +391,7 @@ fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
         tput_hi: 140.0,
     })
     .unwrap();
-    v5.apply(V5Event::SetTermBounds {
+    mind.apply(EggEvent::SetTermBounds {
         term: parse_term("spec:stage_b_fast").unwrap(),
         lat_lo: 4.0,
         lat_hi: 5.0,
@@ -409,14 +401,14 @@ fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
         tput_hi: 150.0,
     })
     .unwrap();
-    v5.apply(V5Event::SetLiquidSla {
+    mind.apply(EggEvent::SetLiquidSla {
         term: slow_pipe,
         max_lat: 20.0,
         max_mem: 1000.0,
         min_tput: 100.0,
     })
     .unwrap();
-    v5.apply(V5Event::SetLiquidSla {
+    mind.apply(EggEvent::SetLiquidSla {
         term: fast_pipe,
         max_lat: 20.0,
         max_mem: 1000.0,
@@ -424,25 +416,21 @@ fn scenario_3_liquid_compositional_sla_infeasibility_pre_test() {
     })
     .unwrap();
 
-    let s4 = v4.tick().unwrap();
-    let s5 = v5.tick().unwrap();
+    let snap = mind.tick().unwrap();
 
-    // v4 has no compositional SLA reasoning (`slow` looks completely clean!)
-    assert!(!s4.watched_terms["slow"].epistemic_bad);
-
-    // v5 derives slow lat [21, 25] > 20 -> sla-infeasible pre-test, while fast [16, 19] passes subty!
-    assert!(s5.watched_terms["slow"].epistemic_bad);
-    assert!(!s5.watched_terms["fast"].epistemic_bad);
-    assert!(s5.sla_infeasible.iter().any(|(_, r)| r == "latency"));
-    assert_eq!(s5.liquid_subty_ok.len(), 1);
-    assert_ne!(s5.session_hazards & 4, 0);
+    // Derives slow lat [21, 25] > 20 -> sla-infeasible pre-test, while fast [16, 19] passes subty!
+    assert!(snap.watched_terms["slow"].epistemic_bad);
+    assert!(!snap.watched_terms["fast"].epistemic_bad);
+    assert!(snap.sla_infeasible.iter().any(|(_, r)| r == "latency"));
+    assert_eq!(snap.liquid_subty_ok.len(), 1);
+    assert_ne!(snap.session_hazards & 4, 0);
 }
 
 #[test]
 fn scenario_4_conservative_k_semiring_multipath_survival() {
-    let mut v5 = V5Memory::new("k_semiring_idea");
-    v5.apply(harness_event().into()).unwrap();
-    v5.apply(
+    let mut mind = EggMind::new("k_semiring_idea");
+    mind.apply(harness_event().into()).unwrap();
+    mind.apply(
         UnifiedEvent::DefineSpec {
             name: "parse".into(),
             dom: TyExpr::parse("Raw"),
@@ -452,7 +440,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
     )
     .unwrap();
     let spec = parse_term("spec:parse").unwrap();
-    v5.apply(
+    mind.apply(
         UnifiedEvent::WatchTerm {
             name: "parse".into(),
             term: spec.clone(),
@@ -463,7 +451,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
 
     // Two independent implementations of `spec:parse`: `fast_v1` (conf=0.80) and `safe_v1` (conf=0.70)
     for (id, conf) in [("fast_v1", 0.80), ("safe_v1", 0.70)] {
-        v5.apply(
+        mind.apply(
             UnifiedEvent::RegisterArtifact {
                 record: UnifiedArtifact {
                     id: id.into(),
@@ -479,12 +467,12 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
             .into(),
         )
         .unwrap();
-        v5.apply(V5Event::SetArtConfidence {
+        mind.apply(EggEvent::SetArtConfidence {
             art_id: id.into(),
             confidence: conf,
         })
         .unwrap();
-        v5.apply(
+        mind.apply(
             UnifiedEvent::RecordCheckPass {
                 art_id: id.into(),
                 kind: CheckKind::Mech,
@@ -494,7 +482,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
             .into(),
         )
         .unwrap();
-        v5.apply(
+        mind.apply(
             UnifiedEvent::RecordCheckPass {
                 art_id: id.into(),
                 kind: CheckKind::Critic,
@@ -506,7 +494,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
         .unwrap();
     }
 
-    let s1 = v5.tick().unwrap();
+    let s1 = mind.tick().unwrap();
     let pv1 = &s1.term_provenance["parse"];
     // Conservative idempotent semiring: max(0.80, 0.70) = 0.80 (NO noisy-OR over-counting to 0.94!)
     assert_eq!(pv1.tier, 2);
@@ -514,7 +502,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
     assert!(!pv1.poisoned_zero);
 
     // Poison `fast_v1` -> KTok("fast_v1") annihilates to KZero, `safe_v1` survives with exact 0.70!
-    v5.apply(
+    mind.apply(
         UnifiedEvent::FlagFlaw {
             art_id: "fast_v1".into(),
             facet: "*".into(),
@@ -524,7 +512,7 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
     )
     .unwrap();
 
-    let s2 = v5.tick().unwrap();
+    let s2 = mind.tick().unwrap();
     let pv2 = &s2.term_provenance["parse"];
     assert_eq!(pv2.tier, 2);
     assert!((pv2.confidence - 0.70).abs() < 1e-9);
@@ -532,9 +520,8 @@ fn scenario_4_conservative_k_semiring_multipath_survival() {
 }
 
 #[test]
-fn scenario_5_and_6_dogfood_blocked_choice_galois_soundness_and_head_to_head_bench() {
-    let mut v4 = UnifiedMemory::new("dogfood_bakeoff");
-    let mut v5 = V5Memory::new("dogfood_bakeoff");
+fn scenario_5_and_6_blocked_choice_galois_soundness_and_batch_io_bench() {
+    let mut mind = EggMind::new("dogfood_bakeoff");
 
     let sla_pred = Pred::and(Pred::ge("tests_passed", 6.0), Pred::ge("novelty", 7.0));
     let mut events: Vec<UnifiedEvent> = vec![
@@ -673,26 +660,14 @@ fn scenario_5_and_6_dogfood_blocked_choice_galois_soundness_and_head_to_head_ben
         choice: "bakeoff".into(),
     });
 
-    // Benchmark JSONL persistence: v4 per-event append (N locks) vs v5 atomic append_batch (1 lock)!
-    let tmp4 = std::env::temp_dir().join(format!("bench_v4_{}.jsonl", std::process::id()));
-    let tmp5 = std::env::temp_dir().join(format!("bench_v5_{}.jsonl", std::process::id()));
-    let _ = std::fs::remove_file(&tmp4);
-    let _ = std::fs::remove_file(&tmp5);
+    // Benchmark JSONL persistence: per-event append (N locks) vs atomic append_batch (1 lock)!
+    let tmp_single =
+        std::env::temp_dir().join(format!("bench_single_{}.jsonl", std::process::id()));
+    let tmp_batch = std::env::temp_dir().join(format!("bench_batch_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_single);
+    let _ = std::fs::remove_file(&tmp_batch);
 
-    let t_v4_io = Instant::now();
-    UnifiedMemory::append_jsonl(
-        &tmp4,
-        &UnifiedEvent::Init {
-            root_idea: "dogfood_bakeoff".into(),
-        },
-    )
-    .unwrap();
-    for ev in &events {
-        UnifiedMemory::append_jsonl(&tmp4, ev).unwrap();
-    }
-    let v4_io_ms = t_v4_io.elapsed().as_secs_f64() * 1000.0;
-
-    let mut batch_events: Vec<V5Event> = Vec::with_capacity(events.len() + 1);
+    let mut batch_events: Vec<EggEvent> = Vec::with_capacity(events.len() + 1);
     batch_events.push(
         UnifiedEvent::Init {
             root_idea: "dogfood_bakeoff".into(),
@@ -702,34 +677,42 @@ fn scenario_5_and_6_dogfood_blocked_choice_galois_soundness_and_head_to_head_ben
     for ev in &events {
         batch_events.push(ev.clone().into());
     }
-    let t_v5_io = Instant::now();
-    V5Memory::append_batch_jsonl(&tmp5, &batch_events).unwrap();
-    let v5_io_ms = t_v5_io.elapsed().as_secs_f64() * 1000.0;
 
-    let _ = std::fs::remove_file(&tmp4);
-    let _ = std::fs::remove_file(format!("{}.lock", tmp4.display()));
-    let _ = std::fs::remove_file(&tmp5);
-    let _ = std::fs::remove_file(format!("{}.lock", tmp5.display()));
+    let t_single_io = Instant::now();
+    for ev in &batch_events {
+        EggMind::append_jsonl(&tmp_single, ev).unwrap();
+    }
+    let single_io_ms = t_single_io.elapsed().as_secs_f64() * 1000.0;
+
+    let t_batch_io = Instant::now();
+    EggMind::append_batch_jsonl(&tmp_batch, &batch_events).unwrap();
+    let batch_io_ms = t_batch_io.elapsed().as_secs_f64() * 1000.0;
+
+    let _ = std::fs::remove_file(&tmp_single);
+    let _ = std::fs::remove_file(format!("{}.lock", tmp_single.display()));
+    let _ = std::fs::remove_file(&tmp_batch);
+    let _ = std::fs::remove_file(format!("{}.lock", tmp_batch.display()));
 
     for ev in events {
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(ev.into()).unwrap();
     }
 
-    // Before capping rejected `cand_c`: v5 explicitly explains the blocked closed choice!
-    let s4_blocked = v4.tick().unwrap();
-    let s5_blocked = v5.tick().unwrap();
-    assert_eq!(s4_blocked.root_status, RootStatus::Active);
-    assert!(s5_blocked.blocked_choices.contains("bakeoff"));
-    assert_ne!(s5_blocked.session_hazards & 32, 0);
+    // Before capping rejected `cand_c`: explicitly explains the blocked closed choice!
+    let snap_blocked = mind.tick().unwrap();
+    assert_eq!(snap_blocked.root_status, RootStatus::Active);
+    assert!(snap_blocked.blocked_choices.contains("bakeoff"));
+    assert_ne!(snap_blocked.session_hazards & 32, 0);
 
     // Galois soundness invariant on render_compact: rendered_mask covers every session_hazards bit!
-    let (snap_text, rendered_mask) = s5_blocked.render_compact(1500);
-    assert_eq!(rendered_mask & s5_blocked.session_hazards, s5_blocked.session_hazards);
+    let (snap_text, rendered_mask) = snap_blocked.render_compact(1500);
+    assert_eq!(
+        rendered_mask & snap_blocked.session_hazards,
+        snap_blocked.session_hazards
+    );
     assert!(snap_text.contains("Blocked Closed Choices"));
     assert!(snap_text.len() <= 1500);
 
-    // Cap rejected `cand_c` + integrate winner `impl_cand_b` -> BOTH v4 and v5 settle to Done!
+    // Cap rejected `cand_c` + integrate winner `impl_cand_b` -> settles to Done!
     let finish = vec![
         UnifiedEvent::CapBranch { goal: c_goal },
         UnifiedEvent::RegisterArtifact {
@@ -758,34 +741,30 @@ fn scenario_5_and_6_dogfood_blocked_choice_galois_soundness_and_head_to_head_ben
         },
     ];
     for ev in finish {
-        v4.apply(ev.clone()).unwrap();
-        v5.apply(ev.into()).unwrap();
+        mind.apply(ev.into()).unwrap();
     }
 
-    let s4_done = v4.tick().unwrap();
-    let s5_done = v5.tick().unwrap();
-    assert_eq!(s4_done.root_status, RootStatus::Done);
-    assert_eq!(s5_done.root_status, RootStatus::Done);
+    let snap_done = mind.tick().unwrap();
+    assert_eq!(snap_done.root_status, RootStatus::Done);
     assert_eq!(
-        s5_done.selected_winners.get("best_slot").map(String::as_str),
+        snap_done.selected_winners.get("best_slot").map(String::as_str),
         Some("impl_cand_b")
     );
-    assert!(s5_done.blocked_choices.is_empty());
-    assert_eq!(s5_done.session_hazards, 0);
+    assert!(snap_done.blocked_choices.is_empty());
+    assert_eq!(snap_done.session_hazards, 0);
 
-    let (done_text, _) = s5_done.render_compact(1500);
+    let (done_text, _) = snap_done.render_compact(1500);
     println!(
-        "\n=== V4 vs V5 DOGFOOD BENCHMARK ({} events) ===\n\
-         JSONL ingest : v4={:.2} ms (per-event locks) | v5={:.2} ms (atomic batch) -> {:.1}x faster\n\
-         Tick latency : v4={:.2} ms | v5={:.2} ms\n\
-         v5 snapshot  : {} chars (Galois hazards={:#08b}, blocked_choices_detected=true)\n",
+        "\n=== EGG-MIND BATCH I/O & BAKEOFF BENCHMARK ({} events) ===\n\
+         JSONL ingest : single={:.2} ms (per-event locks) | batch={:.2} ms (atomic batch) -> {:.1}x faster\n\
+         Tick latency : {:.2} ms\n\
+         Snapshot     : {} chars (Galois hazards={:#08b}, blocked_choices_detected=true)\n",
         batch_events.len(),
-        v4_io_ms,
-        v5_io_ms,
-        v4_io_ms / v5_io_ms.max(0.001),
-        s4_done.elapsed_ms,
-        s5_done.elapsed_ms,
+        single_io_ms,
+        batch_io_ms,
+        single_io_ms / batch_io_ms.max(0.001),
+        snap_done.elapsed_ms,
         done_text.len(),
-        s5_done.session_hazards
+        snap_done.session_hazards
     );
 }

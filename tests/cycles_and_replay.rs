@@ -1,4 +1,4 @@
-//! Comprehensive v6 Leaf Replay & Budgeted Snapshot Test Suite.
+//! Cycle Algebra, Budgeted Snapshot Rendering, and Real 235-Prefix Replay Suite on [`EggMind`].
 //!
 //! Covers:
 //!   1. Self-contained unit/integration tests (no external file dependency):
@@ -7,7 +7,7 @@
 //!      - `unit_supersede_plan_retires_old_cycle_without_ghost_pollution`
 //!      - `unit_retract_artifact_clears_sig_mismatch`
 //!      - `unit_draft_eval_perf_surfaces_perf_slas_failed_and_unmet_slas`
-//!   2. Real 235-prefix replay comparison on `q-fleet-egg/.egg-memory/state.jsonl` (read-only):
+//!   2. Real 235-prefix replay verification on `tests/fixtures/q_fleet_235.jsonl` (read-only):
 //!      - `replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics`
 //!      - Includes Synthetic Augmentation A (`SupersedePlan` on prefix `0..=186`)
 //!      - Includes Synthetic Augmentation B (`RetractArtifact` on prefix `0..=212`)
@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use egg_mind::{
-    CheckKind, Dir, Pred, TermExpr, TyExpr, UnifiedArtifact, UnifiedEvent, UnifiedGoal, V5Event,
-    V5Memory,
+    CheckKind, Dir, EggEvent, EggMind, Pred, TermExpr, TyExpr, UnifiedArtifact, UnifiedEvent,
+    UnifiedGoal,
 };
 
 const Q_FLEET_STATE_PATH: &str = concat!(
@@ -37,8 +37,8 @@ fn schema(name: &str) -> TyExpr {
     TyExpr::Schema(name.to_string())
 }
 
-fn apply_v4(mem: &mut V5Memory, ev: UnifiedEvent) {
-    mem.apply(V5Event::V4 { inner: ev }).unwrap();
+fn apply_v4(mem: &mut EggMind, ev: UnifiedEvent) {
+    mem.apply(EggEvent::V4 { inner: ev }).unwrap();
 }
 
 fn reg_artifact_event(
@@ -66,7 +66,7 @@ fn reg_artifact_event(
     }
 }
 
-fn prove_both(mem: &mut V5Memory, art_id: &str, harness: &str) {
+fn prove_both(mem: &mut EggMind, art_id: &str, harness: &str) {
     apply_v4(
         mem,
         UnifiedEvent::RecordCheckPass {
@@ -87,23 +87,23 @@ fn prove_both(mem: &mut V5Memory, art_id: &str, harness: &str) {
     );
 }
 
-fn parse_v5_line(line: &str, idx: usize) -> Result<V5Event, String> {
-    if let Ok(v5) = serde_json::from_str::<V5Event>(line) {
-        return Ok(v5);
+fn parse_egg_line(line: &str, idx: usize) -> Result<EggEvent, String> {
+    if let Ok(ev) = serde_json::from_str::<EggEvent>(line) {
+        return Ok(ev);
     }
     let v4: UnifiedEvent =
         serde_json::from_str(line).map_err(|e| format!("parse line {}: {e}", idx + 1))?;
-    Ok(V5Event::V4 { inner: v4 })
+    Ok(EggEvent::V4 { inner: v4 })
 }
 
-fn build_memory_from_events(events: &[V5Event]) -> Result<V5Memory, String> {
-    let mut mem: Option<V5Memory> = None;
+fn build_memory_from_events(events: &[EggEvent]) -> Result<EggMind, String> {
+    let mut mem: Option<EggMind> = None;
     for ev in events {
         match ev {
-            V5Event::V4 {
+            EggEvent::V4 {
                 inner: UnifiedEvent::Init { root_idea },
             } => {
-                mem = Some(V5Memory::new(root_idea.clone()));
+                mem = Some(EggMind::new(root_idea.clone()));
             }
             other => {
                 let m = mem.as_mut().ok_or("event log must begin with Init")?;
@@ -120,18 +120,12 @@ fn build_memory_from_events(events: &[V5Event]) -> Result<V5Memory, String> {
 
 #[test]
 fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
-    let mut mem = V5Memory::new("budget_root");
+    let mut mem = EggMind::new("budget_root");
     apply_v4(
         &mut mem,
         reg_artifact_event("ci_harness", "ci", None, None, None, vec![]),
     );
 
-    // Define specs for:
-    // - comp_ab = Compose(leaf_a, leaf_b) where leaf_a & leaf_b are proven -> comp_ab in frontier_integrate
-    // - comp_cd = Compose(leaf_c, leaf_d) where leaf_c is unproven -> leaf_c in frontier_refine_leaves
-    // - leaf_verify has a draft artifact -> frontier.verify
-    // - leaf_leased is assigned to a worker -> active_leases
-    // - leaf_rev1/2/3 each have 3,000+ char RejectReview feedback -> frontier.revise
     for (name, dom, cod) in [
         ("leaf_a", TyExpr::Unit, schema("MidA")),
         ("leaf_b", schema("MidA"), schema("Out")),
@@ -172,7 +166,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         },
     );
 
-    // Combine all goals into one active plan via And
     let g_all = UnifiedGoal::And(
         Box::new(UnifiedGoal::And(
             Box::new(UnifiedGoal::RequireTerm {
@@ -206,7 +199,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         },
     );
 
-    // Prove leaf_a & leaf_b so Compose(leaf_a, leaf_b) enters frontier_integrate
     apply_v4(
         &mut mem,
         reg_artifact_event(
@@ -232,7 +224,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
     );
     prove_both(&mut mem, "art_b", "ci_harness");
 
-    // Draft artifact for leaf_verify -> enters frontier.verify
     apply_v4(
         &mut mem,
         reg_artifact_event(
@@ -245,7 +236,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         ),
     );
 
-    // Active lease on leaf_leased
     apply_v4(
         &mut mem,
         UnifiedEvent::AssignWorker {
@@ -254,7 +244,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         },
     );
 
-    // Failing SLA measurements on draft artifact
     apply_v4(
         &mut mem,
         UnifiedEvent::RecordEvalPerf {
@@ -267,7 +256,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         },
     );
 
-    // 3 RejectReview events with 3,000+ char feedback strings
     for (idx, (art_id, leaf_name)) in [
         ("art_rev1", "leaf_rev1"),
         ("art_rev2", "leaf_rev2"),
@@ -326,7 +314,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         rendered.len()
     );
 
-    // Feedback capped <= 120 chars and revise line capped <= 220 chars
     let revise_line = rendered
         .lines()
         .find(|l| l.starts_with("- revise"))
@@ -343,7 +330,6 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
         "revise feedback was not capped to <= 120 chars: {revise_line}"
     );
 
-    // Zero starvation for leaves, integrate, verify, leases, and SLAs
     assert!(rendered.contains("- leaves"), "missing - leaves in:\n{rendered}");
     assert!(rendered.contains("- integrate"), "missing - integrate in:\n{rendered}");
     assert!(rendered.contains("- verify"), "missing - verify in:\n{rendered}");
@@ -355,7 +341,7 @@ fn unit_budgeted_render_compact_never_starves_frontier_or_slas() {
 
 #[test]
 fn unit_inactive_goal_assign_and_submit_emit_proto_error() {
-    let mut mem = V5Memory::new("seq_root");
+    let mut mem = EggMind::new("seq_root");
     apply_v4(
         &mut mem,
         reg_artifact_event("ci_harness", "ci", None, None, None, vec![]),
@@ -457,7 +443,7 @@ fn unit_inactive_goal_assign_and_submit_emit_proto_error() {
 
 #[test]
 fn unit_supersede_plan_retires_old_cycle_without_ghost_pollution() {
-    let mut mem = V5Memory::new("cycle_root");
+    let mut mem = EggMind::new("cycle_root");
     apply_v4(
         &mut mem,
         reg_artifact_event("ci_harness", "ci", None, None, None, vec![]),
@@ -526,7 +512,7 @@ fn unit_supersede_plan_retires_old_cycle_without_ghost_pollution() {
             support_art: "ci_harness".into(),
         },
     );
-    mem.apply(V5Event::SupersedePlan {
+    mem.apply(EggEvent::SupersedePlan {
         htn_id: "cycle_root".into(),
         old_plan_id: "plan_1".into(),
         new_plan_id: "plan_2".into(),
@@ -553,7 +539,7 @@ fn unit_supersede_plan_retires_old_cycle_without_ghost_pollution() {
 
 #[test]
 fn unit_retract_artifact_clears_sig_mismatch() {
-    let mut mem = V5Memory::new("retract_root");
+    let mut mem = EggMind::new("retract_root");
     apply_v4(
         &mut mem,
         reg_artifact_event("ci_harness", "ci", None, None, None, vec![]),
@@ -601,7 +587,7 @@ fn unit_retract_artifact_clears_sig_mismatch() {
     );
 
     // Retract mis-typed artifact
-    mem.apply(V5Event::RetractArtifact {
+    mem.apply(EggEvent::RetractArtifact {
         art_id: "art_wrong_cod".into(),
         reason: "wrong codomain Report vs VerifiedRouter".into(),
     })
@@ -623,7 +609,7 @@ fn unit_retract_artifact_clears_sig_mismatch() {
 
 #[test]
 fn unit_draft_eval_perf_surfaces_perf_slas_failed_and_unmet_slas() {
-    let mut mem = V5Memory::new("sla_root");
+    let mut mem = EggMind::new("sla_root");
     apply_v4(
         &mut mem,
         reg_artifact_event("ci_harness", "ci", None, None, None, vec![]),
@@ -662,7 +648,7 @@ fn unit_draft_eval_perf_surfaces_perf_slas_failed_and_unmet_slas() {
         },
     );
 
-    // Emit independent RecordEvalPerf BEFORE RegisterArtifact (exact q-fleet-egg pattern)
+    // Emit independent RecordEvalPerf BEFORE RegisterArtifact
     apply_v4(
         &mut mem,
         UnifiedEvent::RecordEvalPerf {
@@ -737,7 +723,7 @@ fn unit_draft_eval_perf_surfaces_perf_slas_failed_and_unmet_slas() {
 }
 
 // ============================================================================
-// 2. Real 235-Prefix Replay Comparison on q-fleet-egg (Read-Only)
+// 2. Real 235-Prefix Replay Comparison on tests/fixtures/q_fleet_235.jsonl
 // ============================================================================
 
 #[test]
@@ -748,15 +734,14 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
         "portable fixture missing: {Q_FLEET_STATE_PATH}"
     );
 
-    // Strictly read-only read (no locks, no writes in q-fleet-egg)
-    let raw = std::fs::read_to_string(state_path).expect("read q-fleet-egg state.jsonl");
-    let events: Vec<V5Event> = raw
+    let raw = std::fs::read_to_string(state_path).expect("read q_fleet_235.jsonl");
+    let events: Vec<EggEvent> = raw
         .lines()
         .enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(idx, l)| parse_v5_line(l.trim(), idx).expect("parse event"))
+        .map(|(idx, l)| parse_egg_line(l.trim(), idx).expect("parse event"))
         .collect();
-    assert_eq!(events.len(), 235, "expected 235 events in q-fleet-egg state.jsonl");
+    assert_eq!(events.len(), 235, "expected 235 events in q_fleet_235.jsonl");
 
     let mut galois_violations = 0usize;
     let mut leaves_starvations = 0usize;
@@ -766,15 +751,15 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
     let mut truncated_prefixes = 0usize;
     let mut non_truncated_prefixes = 0usize;
 
-    let mut mem: Option<V5Memory> = None;
+    let mut mem: Option<EggMind> = None;
 
     for (idx0, ev) in events.iter().enumerate() {
         let k = idx0 + 1;
         match ev {
-            V5Event::V4 {
+            EggEvent::V4 {
                 inner: UnifiedEvent::Init { root_idea },
             } => {
-                mem = Some(V5Memory::new(root_idea.clone()));
+                mem = Some(EggMind::new(root_idea.clone()));
             }
             other => {
                 mem.as_mut()
@@ -819,7 +804,6 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
             verify_starvations += 1;
         }
 
-        // Checkpoint assertions on exact real q-fleet-egg prefixes:
         if matches!(k, 140 | 141 | 156) {
             let revise_line = rendered
                 .lines()
@@ -907,7 +891,7 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
     }
 
     eprintln!(
-        "\n=== q-fleet-egg 235-Prefix Replay Summary ===\n\
+        "\n=== q_fleet_235 235-Prefix Replay Summary ===\n\
          - Total prefixes tested       : {}\n\
          - Galois soundness violations : {}\n\
          - leaves starvation count     : {}\n\
@@ -932,12 +916,10 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
     assert_eq!(verify_starvations, 0, "verify starvation count must be 0");
     assert!(max_rendered_chars <= 1500, "max rendered chars must be <= 1500");
 
-    // ------------------------------------------------------------------------
     // Synthetic Augmentation A: SupersedePlan on prefix 0..=186 (fix_v2)
-    // ------------------------------------------------------------------------
     let mut mem_aug_a = build_memory_from_events(&events[0..=186]).expect("prefix 0..=186");
     mem_aug_a
-        .apply(V5Event::SupersedePlan {
+        .apply(EggEvent::SupersedePlan {
             htn_id: "q_fleet_litellm_router".into(),
             old_plan_id: "plan_1".into(),
             new_plan_id: "fix_v2".into(),
@@ -970,9 +952,7 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
         snap_aug_a.frontier.explore
     );
 
-    // ------------------------------------------------------------------------
     // Synthetic Augmentation B: RetractArtifact on prefix 0..=212 (art_cycle2_design)
-    // ------------------------------------------------------------------------
     let mut mem_aug_b = build_memory_from_events(&events[0..=212]).expect("prefix 0..=212");
     let snap_aug_b_before = mem_aug_b.tick().expect("tick aug B before");
     assert!(
@@ -982,7 +962,7 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
     assert_ne!(snap_aug_b_before.session_hazards & 4, 0);
 
     mem_aug_b
-        .apply(V5Event::RetractArtifact {
+        .apply(EggEvent::RetractArtifact {
             art_id: "art_cycle2_design".into(),
             reason: "wrong codomain Report vs VerifiedRouter".into(),
         })

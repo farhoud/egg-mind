@@ -1,6 +1,9 @@
-//! Unified v6 Egglog Mind Engine (`kernel/core.egg` + `kernel/extensions.egg`).
+//! Unified v6 Egglog Mind Engine (`kernel/egg_mind.egg`).
 //!
-//! Layers Planes 4–7 and the v6 cycle algebra cleanly on top of [`UnifiedMemory`]:
+//! Runs all 7 algebraic planes and the v6 cycle algebra in ONE unified egglog kernel
+//! over [`BaseState`]:
+//!   - **Planes 1–3**: Earned two-tier trust, facet-scoped taint, typed refinement e-graph,
+//!     extensional/intensional epistemics, HTN/OpenBestOf coordination, and canonical leasing
 //!   - **Plane 4**: Static Pre-Spawn Protocol & Slot-Mismatch Checking
 //!   - **Plane 5**: Pre-Merge Patch Commutation & Sheaf Multi-Worktree Gluing
 //!   - **Plane 6**: Conservative Provenance Semiring `K` (`max`/`min`), Compositional Liquid
@@ -21,27 +24,26 @@ use egglog::{EGraph, Enode, Error as EggError, Function, TermDag, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::base::{
-    UnifiedEvent, UnifiedFrontier, UnifiedGoal, UnifiedMemory, WatchedTermView,
+    BaseState, UnifiedEvent, UnifiedFrontier, UnifiedGoal, WatchedTermView,
 };
 use crate::types::{CheckKind, Dir, Pred, RootStatus, TermExpr, TyExpr};
 
-const KERNEL_CORE: &str = include_str!("../kernel/core.egg");
-const KERNEL_EXT: &str = include_str!("../kernel/extensions.egg");
+const KERNEL_EGG: &str = include_str!("../kernel/egg_mind.egg");
 
-/// Idiomatic alias for [`V5Memory`].
-pub type EggMind = V5Memory;
-/// Idiomatic alias for [`V5Event`].
-pub type EggEvent = V5Event;
-/// Idiomatic alias for [`V5Snapshot`].
-pub type EggSnapshot = V5Snapshot;
+/// Backwards-compatible alias for [`EggMind`].
+pub type V5Memory = EggMind;
+/// Backwards-compatible alias for [`EggEvent`].
+pub type V5Event = EggEvent;
+/// Backwards-compatible alias for [`EggSnapshot`].
+pub type V5Snapshot = EggSnapshot;
 
 // ============================================================================
-// 1. V5 Events (Superset of UnifiedEvent via `V4(UnifiedEvent)`)
+// 1. EggEvent (Superset of UnifiedEvent via `V4 { inner: UnifiedEvent }`)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event")]
-pub enum V5Event {
+pub enum EggEvent {
     // Re-export every v4 event transparently via tagged wrapper or direct v5 extensions
     V4 { inner: UnifiedEvent },
     // Plane 4: Explicit choreography steps
@@ -136,14 +138,14 @@ pub enum V5Event {
     },
 }
 
-impl From<UnifiedEvent> for V5Event {
+impl From<UnifiedEvent> for EggEvent {
     fn from(inner: UnifiedEvent) -> Self {
         Self::V4 { inner }
     }
 }
 
 // ============================================================================
-// 2. V5 Snapshot (All v4 fields + v5 static/pre-merge/semiring/liquid/hazard diagnostics)
+// 2. EggSnapshot (Unified Planes 1–7 + v6 Diagnostics)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,19 +168,24 @@ pub struct TermProvView {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct V5Snapshot {
-    // Core v4 fields
+pub struct EggSnapshot {
+    // Core Planes 1–3 fields
     pub root_status: RootStatus,
     pub root_expr: String,
     pub watched_terms: BTreeMap<String, WatchedTermView>,
     pub artifact_statuses: BTreeMap<String, i64>,
     pub tainted_all: BTreeSet<String>,
+    pub tainted_facets: BTreeSet<(String, String)>,
+    pub stale_artifacts: BTreeSet<String>,
+    pub hyp_tiers: BTreeMap<String, (i64, i64)>, // "claim@scope" -> (sup_tier, ref_tier)
     pub selected_winners: BTreeMap<String, String>,
     pub verify_missing_checks: BTreeMap<String, String>,
     pub type_errors: Vec<String>,
     pub sig_mismatches: Vec<String>,
     pub contradicted_terms: Vec<String>,
     pub perf_contradicted: BTreeSet<(String, String)>,
+    pub suspect_impls: BTreeSet<String>,
+    pub suspect_commutes: BTreeSet<(String, String)>,
     pub perf_slas_achieved: Vec<(String, f64, f64, String)>,
     pub perf_slas_failed: Vec<(String, f64, f64, String, f64, f64)>,
     pub unmet_slas: Vec<(String, f64, f64)>,
@@ -186,7 +193,7 @@ pub struct V5Snapshot {
     pub active_leases: BTreeMap<String, String>,
     pub orphaned_workers: BTreeSet<String>,
     pub lease_conflicts: BTreeSet<(String, String, String)>,
-    // New v5 algebraic planes
+    // Planes 4–6 algebraic diagnostics
     pub proto_errors: BTreeSet<(String, String, String)>,
     pub patch_conflicts: BTreeSet<(String, String, String, String, i64, i64)>,
     pub gluing_obstructions: BTreeSet<(String, String, String, String, String, String)>,
@@ -242,7 +249,7 @@ fn trunc_oneline(s: &str, max_chars: usize) -> String {
     out
 }
 
-impl V5Snapshot {
+impl EggSnapshot {
     /// Render a compact, Galois-sound snapshot with fixed per-section budgets so no single
     /// noisy section (such as `revise`) can starve `leaves`, `integrate`, `verify`, `leases`,
     /// `SLAs`, or `interfaces`, while ALWAYS surfacing every active hazard bit (bits 0..5).
@@ -859,12 +866,31 @@ fn format_term_dsl(term: &TermExpr) -> String {
     }
 }
 
+fn extract_unsolved_specs(extracted: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let needle = "(Spec (Atom \"";
+    let mut rest = extracted;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        if let Some(end) = after.find("\"))") {
+            let name = &after[..end];
+            if !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+            rest = &after[end + 3..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 // ============================================================================
-// 4. V5Memory Engine
+// 4. EggMind Engine
 // ============================================================================
 
-pub struct V5Memory {
-    pub base: UnifiedMemory,
+pub struct EggMind {
+    pub base: BaseState,
     // Plane 4: Explicit choreographies
     proto_steps: Vec<(String, String, String, String, String)>,
     proto_branch_projs: Vec<(String, String, String, String)>,
@@ -886,15 +912,13 @@ pub struct V5Memory {
     explore_tags: BTreeSet<(String, String)>,
     // v6 Proven Interface Map (keyed by art_id)
     interfaces: BTreeMap<String, InterfaceCard>,
-    // Track raw v4 log events for replay into EGraph cleanly
-    v4_events: Vec<UnifiedEvent>,
 }
 
-impl V5Memory {
+impl EggMind {
     pub fn new(root_idea: impl Into<String>) -> Self {
         let idea = root_idea.into();
         Self {
-            base: UnifiedMemory::new(idea.clone()),
+            base: BaseState::new(idea),
             proto_steps: Vec::new(),
             proto_branch_projs: Vec::new(),
             proto_waits: Vec::new(),
@@ -910,22 +934,19 @@ impl V5Memory {
             retracted_artifacts: BTreeMap::new(),
             explore_tags: BTreeSet::new(),
             interfaces: BTreeMap::new(),
-            v4_events: vec![UnifiedEvent::Init { root_idea: idea }],
         }
     }
 
-    pub fn apply(&mut self, ev: V5Event) -> Result<(), String> {
+    pub fn apply(&mut self, ev: EggEvent) -> Result<(), String> {
         match ev {
-            V5Event::V4 { inner } => {
+            EggEvent::V4 { inner } => {
                 if let UnifiedEvent::Init { root_idea } = &inner {
                     *self = Self::new(root_idea.clone());
                     return Ok(());
                 }
-                self.base.apply(inner.clone())?;
-                self.v4_events.push(inner);
-                Ok(())
+                self.base.apply(inner)
             }
-            V5Event::ProtoStep {
+            EggEvent::ProtoStep {
                 pid,
                 from_role,
                 to_role,
@@ -936,7 +957,7 @@ impl V5Memory {
                     .push((pid, from_role, to_role, msg_kind, payload));
                 Ok(())
             }
-            V5Event::ProtoBranchProj {
+            EggEvent::ProtoBranchProj {
                 pid,
                 role,
                 branch_a_obs,
@@ -946,7 +967,7 @@ impl V5Memory {
                     .push((pid, role, branch_a_obs, branch_b_obs));
                 Ok(())
             }
-            V5Event::ProtoWait {
+            EggEvent::ProtoWait {
                 pid,
                 waiter_role,
                 waited_role,
@@ -954,11 +975,11 @@ impl V5Memory {
                 self.proto_waits.push((pid, waiter_role, waited_role));
                 Ok(())
             }
-            V5Event::ProtoEnd { pid } => {
+            EggEvent::ProtoEnd { pid } => {
                 self.proto_ends.insert(pid);
                 Ok(())
             }
-            V5Event::RegisterHunk {
+            EggEvent::RegisterHunk {
                 art_id,
                 file,
                 symbol,
@@ -971,11 +992,11 @@ impl V5Memory {
                 self.hunks.push((art_id, file, symbol, start, end));
                 Ok(())
             }
-            V5Event::DeclareMergePair { art1, art2 } => {
+            EggEvent::DeclareMergePair { art1, art2 } => {
                 self.merge_pairs.push((art1, art2));
                 Ok(())
             }
-            V5Event::AssertSection {
+            EggEvent::AssertSection {
                 art_id,
                 region,
                 key,
@@ -984,14 +1005,14 @@ impl V5Memory {
                 self.sections.push((art_id, region, key, val));
                 Ok(())
             }
-            V5Event::SetArtConfidence { art_id, confidence } => {
+            EggEvent::SetArtConfidence { art_id, confidence } => {
                 if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
                     return Err(format!("confidence must be in [0, 1], got {confidence}"));
                 }
                 self.art_confs.insert(art_id, confidence);
                 Ok(())
             }
-            V5Event::SetTermBounds {
+            EggEvent::SetTermBounds {
                 term,
                 lat_lo,
                 lat_hi,
@@ -1007,7 +1028,7 @@ impl V5Memory {
                     .push((term, lat_lo, lat_hi, mem_lo, mem_hi, tput_lo, tput_hi));
                 Ok(())
             }
-            V5Event::SetLiquidSla {
+            EggEvent::SetLiquidSla {
                 term,
                 max_lat,
                 max_mem,
@@ -1016,7 +1037,7 @@ impl V5Memory {
                 self.liquid_slas.push((term, max_lat, max_mem, min_tput));
                 Ok(())
             }
-            V5Event::DecomposeSpec { spec_name, body } => {
+            EggEvent::DecomposeSpec { spec_name, body } => {
                 if spec_name.trim().is_empty() {
                     return Err("spec_name must not be empty".into());
                 }
@@ -1059,7 +1080,7 @@ impl V5Memory {
                 self.decompositions.push((spec_name, body));
                 Ok(())
             }
-            V5Event::SupersedePlan {
+            EggEvent::SupersedePlan {
                 htn_id,
                 old_plan_id,
                 new_plan_id,
@@ -1081,7 +1102,7 @@ impl V5Memory {
                 self.superseded_plans.insert((htn_id, old_plan_id));
                 Ok(())
             }
-            V5Event::RetractArtifact { art_id, reason } => {
+            EggEvent::RetractArtifact { art_id, reason } => {
                 if !self.base.artifacts.contains_key(&art_id) {
                     return Err(format!(
                         "RetractArtifact unknown artifact '{art_id}' (register artifact first)"
@@ -1090,7 +1111,7 @@ impl V5Memory {
                 self.retracted_artifacts.insert(art_id, reason);
                 Ok(())
             }
-            V5Event::TagExploreArtifact { art_id, topic } => {
+            EggEvent::TagExploreArtifact { art_id, topic } => {
                 if art_id.trim().is_empty() || topic.trim().is_empty() {
                     return Err("TagExploreArtifact requires non-empty art_id and topic".into());
                 }
@@ -1102,7 +1123,7 @@ impl V5Memory {
                 self.explore_tags.insert((art_id, topic));
                 Ok(())
             }
-            V5Event::RegisterInterface {
+            EggEvent::RegisterInterface {
                 art_id,
                 spec_name,
                 file,
@@ -1153,13 +1174,13 @@ impl V5Memory {
             .map_err(|e| format!("open lock {}: {e}", lp.display()))
     }
 
-    fn parse_line(t: &str, idx: usize) -> Result<V5Event, String> {
-        if let Ok(v5) = serde_json::from_str::<V5Event>(t) {
-            return Ok(v5);
+    fn parse_line(t: &str, idx: usize) -> Result<EggEvent, String> {
+        if let Ok(ev) = serde_json::from_str::<EggEvent>(t) {
+            return Ok(ev);
         }
         let v4: UnifiedEvent =
             serde_json::from_str(t).map_err(|e| format!("parse line {}: {e}", idx + 1))?;
-        Ok(V5Event::V4 { inner: v4 })
+        Ok(EggEvent::V4 { inner: v4 })
     }
 
     fn load_jsonl_unlocked(path: &Path) -> Result<Self, String> {
@@ -1173,7 +1194,7 @@ impl V5Memory {
             }
             let ev = Self::parse_line(t, idx)?;
             match &ev {
-                V5Event::V4 {
+                EggEvent::V4 {
                     inner: UnifiedEvent::Init { root_idea },
                 } => mem = Some(Self::new(root_idea.clone())),
                 _ => {
@@ -1195,8 +1216,13 @@ impl V5Memory {
         res
     }
 
+    /// Atomic single-event append: delegates to [`Self::append_batch_jsonl`].
+    pub fn append_jsonl(path: &Path, ev: &EggEvent) -> Result<(), String> {
+        Self::append_batch_jsonl(path, std::slice::from_ref(ev))
+    }
+
     /// Atomic batch append: acquires OS lock ONCE, validates every event in order, and flushes all lines.
-    pub fn append_batch_jsonl(path: &Path, events: &[V5Event]) -> Result<(), String> {
+    pub fn append_batch_jsonl(path: &Path, events: &[EggEvent]) -> Result<(), String> {
         let lock_file = Self::open_lock(path)?;
         lock_file
             .lock()
@@ -1209,7 +1235,7 @@ impl V5Memory {
             };
             for ev in events {
                 match ev {
-                    V5Event::V4 {
+                    EggEvent::V4 {
                         inner: UnifiedEvent::Init { root_idea },
                     } => mem = Some(Self::new(root_idea.clone())),
                     other => {
@@ -1225,7 +1251,7 @@ impl V5Memory {
                 .map_err(|e| format!("open {}: {e}", path.display()))?;
             for ev in events {
                 let line = match ev {
-                    V5Event::V4 { inner } => {
+                    EggEvent::V4 { inner } => {
                         serde_json::to_string(inner).map_err(|e| format!("serialize: {e}"))?
                     }
                     other => serde_json::to_string(other).map_err(|e| format!("serialize: {e}"))?,
@@ -1239,102 +1265,39 @@ impl V5Memory {
         res
     }
 
-    pub fn tick(&self) -> Result<V5Snapshot, String> {
+    pub fn tick(&self) -> Result<EggSnapshot, String> {
         let t0 = Instant::now();
         let mut eg = EGraph::default();
-        eg.parse_and_run_program(None, KERNEL_CORE)
-            .map_err(|e| format!("kernel/core.egg load error: {e}"))?;
-        eg.parse_and_run_program(None, KERNEL_EXT)
-            .map_err(|e| format!("kernel/extensions.egg load error: {e}"))?;
+        eg.parse_and_run_program(None, KERNEL_EGG)
+            .map_err(|e| format!("kernel/egg_mind.egg load error: {e}"))?;
 
-        // Reconstruct needed maps from v4_events cleanly
-        let mut supersedes: Vec<(String, String, bool)> = Vec::new();
-        let mut flaws: Vec<(String, String, String)> = Vec::new();
-        let mut checks: Vec<(String, CheckKind, String, String)> = Vec::new();
-        let mut eval_perfs: Vec<(String, String, f64, f64, String, String)> = Vec::new();
-        let mut rejections: Vec<(String, TermExpr, String)> = Vec::new();
-        let mut explores_done: Vec<(String, String)> = Vec::new();
-        let mut ext_intervals: Vec<(TermExpr, String, f64, f64)> = Vec::new();
-        let mut eval_obs: Vec<(String, String, String)> = Vec::new();
-        let mut commutes: BTreeSet<(TermExpr, TermExpr)> = BTreeSet::new();
-        let mut refinements: Vec<(String, String, UnifiedGoal, String)> = Vec::new();
-        let mut candidates: Vec<(String, String, UnifiedGoal, String, String)> = Vec::new();
-        let mut closed_htns: BTreeSet<String> = BTreeSet::new();
-        let mut closed_choices: BTreeSet<String> = BTreeSet::new();
-        let mut capped_branches: Vec<UnifiedGoal> = Vec::new();
-        let mut workers: BTreeMap<String, UnifiedGoal> = BTreeMap::new();
-
-        for ev in &self.v4_events {
-            match ev {
-                UnifiedEvent::SupersedeArtifact { old_art, new_art, breaking } => {
-                    supersedes.push((old_art.clone(), new_art.clone(), *breaking));
-                }
-                UnifiedEvent::FlagFlaw { art_id, facet, reason } => {
-                    flaws.push((art_id.clone(), facet.clone(), reason.clone()));
-                }
-                UnifiedEvent::RecordCheckPass { art_id, kind, actor, harness_art } => {
-                    checks.push((art_id.clone(), *kind, actor.clone(), harness_art.clone()));
-                }
-                UnifiedEvent::RecordEvalPerf { art_id, metric, lo, hi, actor, harness_art } => {
-                    eval_perfs.push((art_id.clone(), metric.clone(), *lo, *hi, actor.clone(), harness_art.clone()));
-                }
-                UnifiedEvent::RejectReview { art_id, target, feedback } => {
-                    rejections.push((art_id.clone(), target.clone(), feedback.clone()));
-                }
-                UnifiedEvent::RecordExploreDone { topic, report_art } => {
-                    explores_done.push((topic.clone(), report_art.clone()));
-                }
-                UnifiedEvent::ObserveExtInterval { term, metric, lo, hi } => {
-                    ext_intervals.push((term.clone(), metric.clone(), *lo, *hi));
-                }
-                UnifiedEvent::ObserveEval { art_id, input_val, output_val } => {
-                    eval_obs.push((art_id.clone(), input_val.clone(), output_val.clone()));
-                }
-                UnifiedEvent::AssumeCommute { a, b } => {
-                    commutes.insert((a.clone(), b.clone()));
-                }
-                UnifiedEvent::DropCommute { a, b } => {
-                    commutes.remove(&(a.clone(), b.clone()));
-                    commutes.remove(&(b.clone(), a.clone()));
-                }
-                UnifiedEvent::AddRefinement { htn_id, plan_id, subgoal, support_art } => {
-                    refinements.push((htn_id.clone(), plan_id.clone(), subgoal.clone(), support_art.clone()));
-                }
-                UnifiedEvent::AddCandidate { choice, approach_id, subgoal, target_tag, support_art } => {
-                    candidates.push((choice.clone(), approach_id.clone(), subgoal.clone(), target_tag.clone(), support_art.clone()));
-                }
-                UnifiedEvent::CloseHtn { htn_id } => {
-                    closed_htns.insert(htn_id.clone());
-                }
-                UnifiedEvent::CloseChoice { choice } => {
-                    closed_choices.insert(choice.clone());
-                }
-                UnifiedEvent::CapBranch { goal } => {
-                    if !capped_branches.contains(goal) {
-                        capped_branches.push(goal.clone());
-                    }
-                }
-                UnifiedEvent::UncapBranch { goal } => {
-                    capped_branches.retain(|g| g != goal);
-                }
-                UnifiedEvent::AssignWorker { worker_id, goal } => {
-                    workers.insert(worker_id.clone(), goal.clone());
-                }
-                UnifiedEvent::ReleaseWorker { worker_id } => {
-                    workers.remove(worker_id);
-                }
-                _ => {}
-            }
-        }
-
-        let revision_pairs: HashSet<(String, String)> = supersedes
+        let revision_pairs: HashSet<(String, String)> = self
+            .base
+            .supersedes
             .iter()
             .map(|(old_a, new_a, _)| (new_a.clone(), old_a.clone()))
             .collect();
 
+        let mut art_facets: HashMap<String, HashSet<String>> = HashMap::new();
+        for id in self.base.artifacts.keys() {
+            art_facets.entry(id.clone()).or_default().insert("*".into());
+        }
+        for (_, _, _, _, art_id, f) in &self.base.evidence {
+            art_facets
+                .entry(art_id.clone())
+                .or_default()
+                .insert(f.clone());
+        }
+        for (art_id, f, _) in &self.base.flaws {
+            art_facets
+                .entry(art_id.clone())
+                .or_default()
+                .insert(f.clone());
+        }
+
         let mut all_htn_ids: BTreeSet<String> = BTreeSet::new();
         all_htn_ids.insert(self.base.root_idea.clone());
-        for (hid, _, _, _) in &refinements {
+        for (hid, _, _, _) in &self.base.refinements {
             all_htn_ids.insert(hid.clone());
         }
 
@@ -1342,8 +1305,9 @@ impl V5Memory {
         let mut art_id_to_val: HashMap<String, Value> = HashMap::new();
         let mut val_to_art_id: HashMap<Value, String> = HashMap::new();
         let mut art_ranks: HashMap<String, i64> = HashMap::new();
+        let mut hyp_val_map: HashMap<Value, (String, String)> = HashMap::new();
 
-        // --- Phase 0: Direct Typed Insertion (v4 + v5 planes) ---
+        // --- Phase 0: Direct Typed Insertion (Planes 1–7 + v6) ---
         eg.update(|mut fs| {
             let rv = intern_goal(&mut fs, &UnifiedGoal::htn(self.base.root_idea.clone()))?;
             root_val = Some(rv);
@@ -1404,7 +1368,7 @@ impl V5Memory {
                 assert_rel(&mut fs, "flawed", (av, "*", reason.as_str()))?;
             }
 
-            for (art_id, kind, actor, harness) in &checks {
+            for (art_id, kind, actor, harness) in &self.base.checks {
                 if self.retracted_artifacts.contains_key(art_id) {
                     continue;
                 }
@@ -1416,7 +1380,7 @@ impl V5Memory {
                 };
                 assert_rel(&mut fs, "check-pass", (av, ks, actor.as_str(), hv))?;
             }
-            for (art_id, m, lo_v, hi_v, actor, harness) in &eval_perfs {
+            for (art_id, m, lo_v, hi_v, actor, harness) in &self.base.eval_perfs {
                 if self.retracted_artifacts.contains_key(art_id) {
                     continue;
                 }
@@ -1428,7 +1392,7 @@ impl V5Memory {
                     (av, m.as_str(), *lo_v, *hi_v, actor.as_str(), hv),
                 )?;
             }
-            for (art_id, target, fb) in &rejections {
+            for (art_id, target, fb) in &self.base.rejections {
                 if self.retracted_artifacts.contains_key(art_id) {
                     continue;
                 }
@@ -1436,7 +1400,7 @@ impl V5Memory {
                 let vt = intern_term(&mut fs, target)?;
                 assert_rel(&mut fs, "review-rejected", (av, vt, fb.as_str()))?;
             }
-            for (topic, rep) in &explores_done {
+            for (topic, rep) in &self.base.explores_done {
                 if self.retracted_artifacts.contains_key(rep) {
                     continue;
                 }
@@ -1450,28 +1414,50 @@ impl V5Memory {
                 let av = fs.add("ArtId", art_id.as_str())?;
                 assert_rel(&mut fs, "explore-done", (topic.as_str(), av))?;
             }
-            for (term, m, lo_v, hi_v) in &ext_intervals {
+            for (term, m, lo_v, hi_v) in &self.base.ext_intervals {
                 let vt = intern_term(&mut fs, term)?;
                 let obs = fs.add("Metric", (m.as_str(), vt))?;
                 fs.set("lo", obs, *lo_v)?;
                 fs.set("hi", obs, *hi_v)?;
             }
-            for (art_id, x, y) in &eval_obs {
+            for (art_id, x, y) in &self.base.eval_obs {
                 if self.retracted_artifacts.contains_key(art_id) {
                     continue;
                 }
                 assert_rel(&mut fs, "eval-obs", (art_id.as_str(), x.as_str(), y.as_str()))?;
             }
-            for (a, b) in &commutes {
+            for (a, b) in &self.base.active_commutes {
                 let va = intern_term(&mut fs, a)?;
                 let vb = intern_term(&mut fs, b)?;
                 assert_rel(&mut fs, "assume-commute", (va, vb))?;
             }
-            for (art_id, f, r) in &flaws {
+            for (ev_id, hyp, pol, tier, art_id, f) in &self.base.evidence {
+                if self.retracted_artifacts.contains_key(art_id) {
+                    continue;
+                }
+                let hv = fs.add("ScopedHyp", (hyp.claim.as_str(), hyp.scope.as_str()))?;
+                hyp_val_map.insert(hv, (hyp.claim.clone(), hyp.scope.clone()));
+                let av = fs.add("ArtId", art_id.as_str())?;
+                assert_rel(
+                    &mut fs,
+                    "raw-evidence",
+                    (ev_id.as_str(), hv, *pol as i64, *tier, av, f.as_str()),
+                )?;
+            }
+            for (hyp, outcome, meta) in &self.base.adjudications {
+                if self.retracted_artifacts.contains_key(meta) {
+                    continue;
+                }
+                let hv = fs.add("ScopedHyp", (hyp.claim.as_str(), hyp.scope.as_str()))?;
+                hyp_val_map.insert(hv, (hyp.claim.clone(), hyp.scope.clone()));
+                let mv = fs.add("ArtId", meta.as_str())?;
+                assert_rel(&mut fs, "adjudicated", (hv, *outcome as i64, mv))?;
+            }
+            for (art_id, f, r) in &self.base.flaws {
                 let av = fs.add("ArtId", art_id.as_str())?;
                 assert_rel(&mut fs, "flawed", (av, f.as_str(), r.as_str()))?;
             }
-            for (old_a, new_a, breaking) in &supersedes {
+            for (old_a, new_a, breaking) in &self.base.supersedes {
                 let ov = fs.add("ArtId", old_a.as_str())?;
                 let nv = fs.add("ArtId", new_a.as_str())?;
                 assert_rel(
@@ -1480,7 +1466,7 @@ impl V5Memory {
                     (ov, nv, if *breaking { 1_i64 } else { 0_i64 }),
                 )?;
             }
-            for (hid, pid, sub, sup) in &refinements {
+            for (hid, pid, sub, sup) in &self.base.refinements {
                 if self.superseded_plans.contains(&(hid.clone(), pid.clone())) {
                     continue;
                 }
@@ -1488,29 +1474,29 @@ impl V5Memory {
                 let sa = fs.add("ArtId", sup.as_str())?;
                 assert_rel(&mut fs, "refines", (hid.as_str(), pid.as_str(), sg, sa))?;
             }
-            for (ch, aid, sub, tag, sup) in &candidates {
+            for (ch, aid, sub, tag, sup) in &self.base.candidates {
                 let vc = fs.add("ChoiceId", ch.as_str())?;
                 let sg = intern_goal(&mut fs, sub)?;
                 let sa = fs.add("ArtId", sup.as_str())?;
                 assert_rel(&mut fs, "candidate", (vc, aid.as_str(), sg, tag.as_str(), sa))?;
             }
-            for hid in &closed_htns {
+            for hid in &self.base.closed_htns {
                 assert_rel(&mut fs, "htn-closed", hid.as_str())?;
             }
-            for ch in &closed_choices {
+            for ch in &self.base.closed_choices {
                 let vc = fs.add("ChoiceId", ch.as_str())?;
                 assert_rel(&mut fs, "choice-closed", vc)?;
             }
-            for g in &capped_branches {
+            for g in &self.base.capped_branches {
                 let vg = intern_goal(&mut fs, g)?;
                 assert_rel(&mut fs, "branch-capped", vg)?;
             }
-            for (w_id, wg) in &workers {
+            for (w_id, wg) in &self.base.workers {
                 let vg = intern_goal(&mut fs, wg)?;
                 assert_rel(&mut fs, "worker-goal", (w_id.as_str(), vg))?;
             }
 
-            // --- v5 Plane 4–6 inputs ---
+            // --- Planes 4–6 inputs ---
             for (pid, fr, tr, mk, pl) in &self.proto_steps {
                 assert_rel(
                     &mut fs,
@@ -1576,7 +1562,7 @@ impl V5Memory {
                 let vt = intern_term(&mut fs, term)?;
                 assert_rel(&mut fs, "liquid-sla", (vt, *ml, *mm, *mt))?;
             }
-            // --- v5 Plane 7 inputs ---
+            // --- Plane 7 inputs ---
             for (spec_name, body) in &self.decompositions {
                 let _sp = intern_term(&mut fs, &TermExpr::SpecAtom(spec_name.clone()))?;
                 let vb = intern_term(&mut fs, body)?;
@@ -1584,17 +1570,17 @@ impl V5Memory {
             }
             Ok(())
         })
-        .map_err(|e| format!("v5 insert error: {e}"))?;
+        .map_err(|e| format!("insert error: {e}"))?;
 
-        // --- Phase 1: Taint + v5 Pre-Spawn Protocol + v5 Patch/Sheaf Obstructions ---
+        // --- Phase 1: Taint + Pre-Spawn Protocol + Patch/Sheaf Obstructions ---
         eg.parse_and_run_program(
             None,
-            "(run-schedule (saturate v5_proto) (saturate v5_patch_sheaf) (saturate taint))",
+            "(run-schedule (saturate proto) (saturate patch_sheaf) (saturate taint))",
         )
-        .map_err(|e| format!("v5 phase1 error: {e}"))?;
+        .map_err(|e| format!("phase1 error: {e}"))?;
 
-        // Stratified complements for Plane 4 (`slot-unbound`, `proto-missing-mech-cand`)
-        // and Plane 5 (`patch-merge-clean`, `sheaf-glued`) + v4 `valid-artifact`/`not-stale`
+        // Stratified complements for Plane 4 (`slot-unbound`, `proto-missing-mech-cand`),
+        // Plane 5 (`patch-merge-clean`, `sheaf-glued`), and Plane 1 (`valid-artifact`/`valid-facet`/`not-stale`)
         let mut bound_slots: HashSet<String> = HashSet::new();
         eg.constructor_enodes("slot-bound", |e| {
             bound_slots.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
@@ -1639,6 +1625,15 @@ impl V5Memory {
         })
         .map_err(|e| format!("read tainted-all: {e}"))?;
 
+        let mut tainted_facets: BTreeSet<(String, String)> = BTreeSet::new();
+        eg.constructor_enodes("tainted-facet", |e| {
+            let f = eg.value_to_base::<egglog::sort::S>(e.children[1]).0;
+            if let Some(id) = val_to_art_id.get(&e.children[0]) {
+                tainted_facets.insert((id.clone(), f));
+            }
+        })
+        .map_err(|e| format!("read tainted-facet: {e}"))?;
+
         let mut stale_artifacts: BTreeSet<String> = BTreeSet::new();
         eg.constructor_enodes("stale", |e| {
             if let Some(id) = val_to_art_id.get(&e.children[0]) {
@@ -1672,28 +1667,36 @@ impl V5Memory {
                     if !stale_artifacts.contains(art_id) {
                         assert_rel(&mut fs, "not-stale", *av)?;
                     }
-                    assert_rel(&mut fs, "valid-facet", (*av, "*"))?;
+                    if let Some(facets) = art_facets.get(art_id) {
+                        for f in facets {
+                            if !tainted_facets.contains(&(art_id.clone(), f.clone()))
+                                && !tainted_facets.contains(&(art_id.clone(), "*".to_string()))
+                            {
+                                assert_rel(&mut fs, "valid-facet", (*av, f.as_str()))?;
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
         })
-        .map_err(|e| format!("v5 phase2 error: {e}"))?;
+        .map_err(|e| format!("phase2 error: {e}"))?;
 
-        // --- Phase 3: Trust + Refinement E-Graph + v5 Semiring, Liquid Types & Divide-and-Conquer ---
+        // --- Phase 3: Trust + Refinement E-Graph + Semiring, Liquid Types & Divide-and-Conquer ---
         eg.parse_and_run_program(
             None,
             "(run-schedule
-               (saturate v5_proto_strat)
-               (saturate v5_merge_strat)
+               (saturate proto_strat)
+               (saturate merge_strat)
                (saturate trust)
                (repeat 6
-                 (seq (saturate typing) (saturate v5_decompose) (saturate algebra) (saturate typing)
+                 (seq (saturate typing) (saturate decompose) (saturate algebra) (saturate typing)
                       (saturate verify) (saturate typing) (saturate epistemic)
                       peval (saturate typing) (saturate lattice)
-                      (saturate v5_liquid) (saturate v5_semiring)))
+                      (saturate liquid) (saturate semiring)))
                (saturate planning))",
         )
-        .map_err(|e| format!("v5 phase3 error: {e}"))?;
+        .map_err(|e| format!("phase3 error: {e}"))?;
 
         let mut verified_ids: BTreeSet<String> = BTreeSet::new();
         eg.constructor_enodes("artifact-verified", |e| {
@@ -1702,8 +1705,13 @@ impl V5Memory {
             }
         })
         .map_err(|e| format!("read artifact-verified: {e}"))?;
-        let rejected_ids: HashSet<String> =
-            rejections.iter().map(|(a, _, _)| a.clone()).collect();
+        let rejected_ids: HashSet<String> = self
+            .base
+            .rejections
+            .iter()
+            .filter(|(a, _, _)| !self.retracted_artifacts.contains_key(a))
+            .map(|(a, _, _)| a.clone())
+            .collect();
 
         eg.update(|mut fs| {
             for (art_id, av) in &art_id_to_val {
@@ -1718,7 +1726,7 @@ impl V5Memory {
             }
             Ok(())
         })
-        .map_err(|e| format!("v5 phase3b error: {e}"))?;
+        .map_err(|e| format!("phase3b error: {e}"))?;
 
         // --- Phase 4 & 5: Multi-Level HTN + OpenBestOf Fixed-Point Loop ---
         let mut last_pass: i64 = 0;
@@ -1853,7 +1861,7 @@ impl V5Memory {
                 }
             }
             for hid in &all_htn_ids {
-                if !closed_htns.contains(hid) {
+                if !self.base.closed_htns.contains(hid) {
                     assert_rel(&mut fs, "htn-open", hid.as_str())?;
                 }
             }
@@ -1873,13 +1881,13 @@ impl V5Memory {
             }
             Ok(())
         })
-        .map_err(|e| format!("v5 phase5b error: {e}"))?;
+        .map_err(|e| format!("phase5b error: {e}"))?;
 
         eg.parse_and_run_program(
             None,
-            "(run-schedule (saturate rollup) (saturate frontier) (saturate v5_dc_frontier) (saturate v5_plan_reach))",
+            "(run-schedule (saturate rollup) (saturate frontier) (saturate dc_frontier) (saturate plan_reach))",
         )
-        .map_err(|e| format!("v5 frontier/plan_reach error: {e}"))?;
+        .map_err(|e| format!("frontier/plan_reach error: {e}"))?;
 
         // --- Phase 5c: Loud proto-error for inactive-goal-lease & inactive-spec-submit ---
         let mut active_goals_5c: HashSet<Value> = HashSet::new();
@@ -1904,8 +1912,8 @@ impl V5Memory {
         })
         .map_err(|e| format!("assert inactive-goal error: {e}"))?;
 
-        eg.parse_and_run_program(None, "(run-schedule (saturate v5_inactive))")
-            .map_err(|e| format!("v5_inactive error: {e}"))?;
+        eg.parse_and_run_program(None, "(run-schedule (saturate inactive))")
+            .map_err(|e| format!("inactive error: {e}"))?;
 
         let mut inactive_terms_5c: HashSet<Value> = HashSet::new();
         eg.constructor_enodes("inactive-term", |e| {
@@ -1976,15 +1984,16 @@ impl V5Memory {
             }
             Ok(())
         })
-        .map_err(|e| format!("v5 phase5c proto-error assert: {e}"))?;
+        .map_err(|e| format!("phase5c proto-error assert: {e}"))?;
 
-        eg.parse_and_run_program(None, "(run-schedule (saturate v5_hazards))")
-            .map_err(|e| format!("v5 hazards error: {e}"))?;
+        eg.parse_and_run_program(None, "(run-schedule (saturate hazards))")
+            .map_err(|e| format!("hazards error: {e}"))?;
 
         // --- Phase 6: Direct Typed Extraction ---
         let goal_sort = eg.get_sort_by_name("Goal").ok_or("missing Goal sort")?.clone();
         let term_sort = eg.get_sort_by_name("Term").ok_or("missing Term sort")?.clone();
         let ty_sort = eg.get_sort_by_name("Ty").ok_or("missing Ty sort")?.clone();
+        let hyp_sort = eg.get_sort_by_name("Hyp").ok_or("missing Hyp sort")?.clone();
 
         let mut watched_meta: Vec<(String, Value, i64, bool, bool, Option<(i64, f64, bool)>)> =
             Vec::new();
@@ -2061,6 +2070,7 @@ impl V5Memory {
         let mut term_provenance = BTreeMap::new();
         for (name, cv, st, wt, bad, prov_info) in watched_meta {
             let extracted_plan = fmt_term(cv);
+            let unsolved_specs = extract_unsolved_specs(&extracted_plan);
             if let Some((kt, kc, pz)) = prov_info {
                 term_provenance.insert(
                     name.clone(),
@@ -2080,7 +2090,7 @@ impl V5Memory {
                     well_typed: wt,
                     epistemic_bad: bad,
                     extracted_plan,
-                    unsolved_specs: Vec::new(),
+                    unsolved_specs,
                 },
             );
         }
@@ -2092,6 +2102,37 @@ impl V5Memory {
             artifact_statuses.insert(name, st);
         })
         .map_err(|e| format!("read artifact-status: {e}"))?;
+
+        eg.constructor_enodes("ScopedHyp", |e| {
+            let claim = eg.value_to_base::<egglog::sort::S>(e.children[0]).0;
+            let scope = eg.value_to_base::<egglog::sort::S>(e.children[1]).0;
+            hyp_val_map.insert(e.eclass, (claim, scope));
+        })
+        .map_err(|e| format!("read ScopedHyp: {e}"))?;
+
+        let resolve_hyp = |hv: Value| -> (String, String) {
+            hyp_val_map.get(&hv).cloned().unwrap_or_else(|| {
+                let s = eg
+                    .extract_value_to_string(&hyp_sort, hv)
+                    .map(|(x, _)| x)
+                    .unwrap_or_else(|_| format!("{hv:?}"));
+                (s, String::new())
+            })
+        };
+
+        let mut hyp_tiers: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        eg.function_entries("sup-tier", |e| {
+            let (c, s) = resolve_hyp(e.inputs[0]);
+            let key = format!("{c}@{s}");
+            hyp_tiers.entry(key).or_insert((0, 0)).0 = eg.value_to_base::<i64>(e.output);
+        })
+        .map_err(|e| format!("read sup-tier: {e}"))?;
+        eg.function_entries("ref-tier", |e| {
+            let (c, s) = resolve_hyp(e.inputs[0]);
+            let key = format!("{c}@{s}");
+            hyp_tiers.entry(key).or_insert((0, 0)).1 = eg.value_to_base::<i64>(e.output);
+        })
+        .map_err(|e| format!("read ref-tier: {e}"))?;
 
         let mut selected_winners = BTreeMap::new();
         eg.constructor_enodes("selected-winner", |e| {
@@ -2140,6 +2181,18 @@ impl V5Memory {
         })
         .map_err(|e| format!("read perf-contradicted: {e}"))?;
 
+        let mut suspect_impls = BTreeSet::new();
+        eg.constructor_enodes("suspect-impl", |e| {
+            suspect_impls.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
+        })
+        .map_err(|e| format!("read suspect-impl: {e}"))?;
+
+        let mut suspect_commutes = BTreeSet::new();
+        eg.constructor_enodes("suspect-commute", |e| {
+            suspect_commutes.insert((fmt_term(e.children[0]), fmt_term(e.children[1])));
+        })
+        .map_err(|e| format!("read suspect-commute: {e}"))?;
+
         let mut perf_slas_achieved = Vec::new();
         eg.constructor_enodes("perf-sla-achieved", |e| {
             perf_slas_achieved.push((
@@ -2183,6 +2236,10 @@ impl V5Memory {
             frontier.decompose.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
         })
         .map_err(|e| format!("read frontier-decompose: {e}"))?;
+        eg.constructor_enodes("frontier-pivot", |e| {
+            frontier.pivot.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
+        })
+        .map_err(|e| format!("read frontier-pivot: {e}"))?;
         eg.constructor_enodes("frontier-refine", |e| {
             frontier.refine_terms.insert(fmt_term(e.children[0]));
         })
@@ -2207,6 +2264,24 @@ impl V5Memory {
             }
         })
         .map_err(|e| format!("read frontier-revise: {e}"))?;
+        eg.constructor_enodes("frontier-test", |e| {
+            let (c, s) = resolve_hyp(e.children[0]);
+            frontier
+                .test
+                .insert((c, s, eg.value_to_base::<i64>(e.children[1])));
+        })
+        .map_err(|e| format!("read frontier-test: {e}"))?;
+        eg.constructor_enodes("frontier-reconcile", |e| {
+            let (c, s) = resolve_hyp(e.children[0]);
+            frontier
+                .reconcile
+                .insert((c, s, eg.value_to_base::<i64>(e.children[1])));
+        })
+        .map_err(|e| format!("read frontier-reconcile: {e}"))?;
+        eg.constructor_enodes("frontier-escalate", |_| {
+            frontier.escalated = true;
+        })
+        .map_err(|e| format!("read frontier-escalate: {e}"))?;
 
         let mut verify_missing_checks = BTreeMap::new();
         for (art_id, target) in &frontier.verify {
@@ -2215,10 +2290,10 @@ impl V5Memory {
                 continue;
             }
             let author = self.base.artifacts.get(art_id).map(|r| r.author.as_str()).unwrap_or("");
-            let has_mech = checks.iter().any(|(a, k, _, h)| {
+            let has_mech = self.base.checks.iter().any(|(a, k, _, h)| {
                 a == art_id && matches!(k, CheckKind::Mech) && !tainted_all.contains(h)
             });
-            let has_critic = checks.iter().any(|(a, k, actor, _)| {
+            let has_critic = self.base.checks.iter().any(|(a, k, actor, _)| {
                 a == art_id && matches!(k, CheckKind::Critic) && actor != author
             });
             let need = match (has_mech, has_critic) {
@@ -2244,7 +2319,7 @@ impl V5Memory {
         })
         .map_err(|e| format!("read active worker-goal: {e}"))?;
         let mut orphaned_workers = BTreeSet::new();
-        for w in workers.keys() {
+        for w in self.base.workers.keys() {
             if !live_workers.contains(w) {
                 orphaned_workers.insert(w.clone());
             }
@@ -2446,7 +2521,7 @@ impl V5Memory {
                 let dead_v = fs.add("Dead", egglog::RawValues(vec![]))?;
                 for c in &blocked_choices {
                     let mut details: Vec<String> = Vec::new();
-                    for (ch, aid, subgoal, _tag, support_art) in &candidates {
+                    for (ch, aid, subgoal, _tag, support_art) in &self.base.candidates {
                         if ch != c
                             || tainted_all.contains(support_art)
                             || !art_id_to_val.contains_key(support_art)
@@ -2540,18 +2615,23 @@ impl V5Memory {
             }
         }
 
-        Ok(V5Snapshot {
+        Ok(EggSnapshot {
             root_status,
             root_expr,
             watched_terms,
             artifact_statuses,
             tainted_all,
+            tainted_facets,
+            stale_artifacts,
+            hyp_tiers,
             selected_winners,
             verify_missing_checks,
             type_errors,
             sig_mismatches,
             contradicted_terms,
             perf_contradicted,
+            suspect_impls,
+            suspect_commutes,
             perf_slas_achieved,
             perf_slas_failed,
             unmet_slas,
@@ -2597,7 +2677,7 @@ mod plane7_tests {
     }
 
     fn reg_art(
-        mem: &mut V5Memory,
+        mem: &mut EggMind,
         id: &str,
         author: &str,
         dom: Option<TyExpr>,
@@ -2626,7 +2706,7 @@ mod plane7_tests {
         .unwrap();
     }
 
-    fn prove_art(mem: &mut V5Memory, id: &str, harness: &str) {
+    fn prove_art(mem: &mut EggMind, id: &str, harness: &str) {
         mem.apply(
             UnifiedEvent::RecordCheckPass {
                 art_id: id.to_string(),
@@ -2651,7 +2731,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_cycle_rejection_direct_and_indirect() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         for (n, d, c) in [
             ("a", "A", "C"),
             ("b", "A", "C"),
@@ -2670,27 +2750,27 @@ mod plane7_tests {
         }
         // Empty spec name rejected
         assert!(mem
-            .apply(V5Event::DecomposeSpec {
+            .apply(EggEvent::DecomposeSpec {
                 spec_name: "  ".into(),
                 body: compose(spec("a"), spec("b")),
             })
             .is_err());
         // Direct self-cycle rejected
         assert!(mem
-            .apply(V5Event::DecomposeSpec {
+            .apply(EggEvent::DecomposeSpec {
                 spec_name: "a".into(),
                 body: compose(spec("a"), spec("b")),
             })
             .is_err());
         // Valid decomposition b = compose(a, c)
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "b".into(),
             body: compose(spec("a"), spec("c")),
         })
         .unwrap();
         // Indirect cycle a = compose(b, d) rejected
         assert!(mem
-            .apply(V5Event::DecomposeSpec {
+            .apply(EggEvent::DecomposeSpec {
                 spec_name: "a".into(),
                 body: compose(spec("b"), spec("d")),
             })
@@ -2699,7 +2779,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_undefined_spec_in_decompose_rejected() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         mem.apply(
             UnifiedEvent::DefineSpec {
                 name: "parent".into(),
@@ -2721,7 +2801,7 @@ mod plane7_tests {
 
         // Undefined target spec
         let err_target = mem
-            .apply(V5Event::DecomposeSpec {
+            .apply(EggEvent::DecomposeSpec {
                 spec_name: "no_such_target".into(),
                 body: compose(spec("child1"), spec("child1")),
             })
@@ -2730,7 +2810,7 @@ mod plane7_tests {
 
         // Undefined child spec
         let err_child = mem
-            .apply(V5Event::DecomposeSpec {
+            .apply(EggEvent::DecomposeSpec {
                 spec_name: "parent".into(),
                 body: compose(spec("child1"), spec("no_such_child")),
             })
@@ -2740,7 +2820,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_and_type_mismatch_emits_type_error_and_hazard_bit4() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         for (n, d, c) in [
             ("left", "A", "B"),
@@ -2787,7 +2867,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_cap_branch_on_leaf_lease_no_dead_resurrection_or_contagion() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         for (n, d, c) in [
             ("pipe", "A", "C"),
@@ -2856,7 +2936,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_render_compact_multibyte_utf8_truncation_no_panic() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         mem.apply(
             UnifiedEvent::DefineSpec {
@@ -2909,7 +2989,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_sig_mismatch_rejected_without_nomerge_panic() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         for (n, d, c) in [
             ("pipe", "A", "C"),
             ("step1", "A", "B"),
@@ -2925,7 +3005,7 @@ mod plane7_tests {
             )
             .unwrap();
         }
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "pipe".into(),
             body: compose(spec("step1"), spec("step2_wrong")),
         })
@@ -2943,7 +3023,7 @@ mod plane7_tests {
 
     #[test]
     fn plane7_end_to_end_divide_and_conquer_frontier_verify_lease_integrate() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
 
@@ -3001,7 +3081,7 @@ mod plane7_tests {
         assert!(txt0.contains("undecomposed contenders"));
 
         // 2) Mid-run decompose contender = compose(step1, step2)
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "contender".into(),
             body: compose(spec("step1"), spec("step2")),
         })
@@ -3145,7 +3225,7 @@ mod plane7_tests {
 
     #[test]
     fn v51_non_breaking_supersede_clears_frontier_verify_and_proven_leaf_clears_revise() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         for (n, d, c) in [
@@ -3173,7 +3253,7 @@ mod plane7_tests {
             .into(),
         )
         .unwrap();
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "pipe".into(),
             body: compose(spec("leaf1"), spec("leaf2")),
         })
@@ -3257,7 +3337,7 @@ mod plane7_tests {
 
     #[test]
     fn v51_short_spec_integrate_and_actionable_blocked_choice_diagnostics() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         for (n, d, c) in [
@@ -3316,7 +3396,7 @@ mod plane7_tests {
             .into(),
         )
         .unwrap();
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "choice__a".into(),
             body: compose(spec("a_leaf1"), spec("a_leaf2")),
         })
@@ -3432,7 +3512,7 @@ mod plane7_tests {
 
     #[test]
     fn v51_render_compact_suppresses_composite_refine_noise_galois_sound() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         for (n, d, c) in [
@@ -3475,7 +3555,7 @@ mod plane7_tests {
             .into(),
         )
         .unwrap();
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "comp_spec".into(),
             body: compose(spec("step1"), spec("step2")),
         })
@@ -3560,7 +3640,7 @@ mod v6_tests {
     }
 
     fn reg_art(
-        mem: &mut V5Memory,
+        mem: &mut EggMind,
         id: &str,
         author: &str,
         dom: Option<TyExpr>,
@@ -3589,7 +3669,7 @@ mod v6_tests {
         .unwrap();
     }
 
-    fn prove_art(mem: &mut V5Memory, id: &str, harness: &str) {
+    fn prove_art(mem: &mut EggMind, id: &str, harness: &str) {
         mem.apply(
             UnifiedEvent::RecordCheckPass {
                 art_id: id.to_string(),
@@ -3614,7 +3694,7 @@ mod v6_tests {
 
     #[test]
     fn v6_draft_inclusive_perf_sla_failed_and_render_budget_no_starvation() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         for (n, d, c) in [
@@ -3737,7 +3817,7 @@ mod v6_tests {
             vec![],
         );
         prove_art(&mut mem, "art_c", "harness");
-        mem.apply(V5Event::RegisterInterface {
+        mem.apply(EggEvent::RegisterInterface {
             art_id: "art_c".into(),
             spec_name: "leaf_c".into(),
             file: "src/leaf_c.rs".into(),
@@ -3784,7 +3864,7 @@ mod v6_tests {
 
     #[test]
     fn v6_supersede_plan_retires_old_plan_and_clears_ghost_blocked_choice() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         for (n, d, c) in [("old_s", "A", "B"), ("new_s", "A", "B")] {
@@ -3800,14 +3880,14 @@ mod v6_tests {
         }
         // Validation guards
         assert!(mem
-            .apply(V5Event::SupersedePlan {
+            .apply(EggEvent::SupersedePlan {
                 htn_id: "".into(),
                 old_plan_id: "p1".into(),
                 new_plan_id: "p2".into(),
             })
             .is_err());
         assert!(mem
-            .apply(V5Event::SupersedePlan {
+            .apply(EggEvent::SupersedePlan {
                 htn_id: "root".into(),
                 old_plan_id: "p1".into(),
                 new_plan_id: "p1".into(),
@@ -3859,7 +3939,7 @@ mod v6_tests {
             .into(),
         )
         .unwrap();
-        mem.apply(V5Event::SupersedePlan {
+        mem.apply(EggEvent::SupersedePlan {
             htn_id: "root".into(),
             old_plan_id: "p1".into(),
             new_plan_id: "p2".into(),
@@ -3880,7 +3960,7 @@ mod v6_tests {
 
     #[test]
     fn v6_retract_artifact_clears_sig_mismatch_and_taints_dependents() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         mem.apply(
             UnifiedEvent::DefineSpec {
@@ -3904,7 +3984,7 @@ mod v6_tests {
 
         // Unknown artifact rejected
         assert!(mem
-            .apply(V5Event::RetractArtifact {
+            .apply(EggEvent::RetractArtifact {
                 art_id: "missing".into(),
                 reason: "oops".into(),
             })
@@ -3935,7 +4015,7 @@ mod v6_tests {
         assert_ne!(s0.session_hazards & 4, 0);
 
         // Retract bad_art -> sig_mismatches clears, and child_art is tainted!
-        mem.apply(V5Event::RetractArtifact {
+        mem.apply(EggEvent::RetractArtifact {
             art_id: "bad_art".into(),
             reason: "wrong codomain".into(),
         })
@@ -3953,7 +4033,7 @@ mod v6_tests {
 
     #[test]
     fn v6_tag_explore_artifact_and_loud_inactive_proto_errors() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         mem.apply(
@@ -4022,7 +4102,7 @@ mod v6_tests {
 
         // Tag an explore report -> surfaces in frontier.verify with [needs: critic]
         reg_art(&mut mem, "eda_rep", "researcher", None, None, None, vec![]);
-        mem.apply(V5Event::TagExploreArtifact {
+        mem.apply(EggEvent::TagExploreArtifact {
             art_id: "eda_rep".into(),
             topic: "eda_phase".into(),
         })
@@ -4060,7 +4140,7 @@ mod v6_tests {
 
     #[test]
     fn v6_proven_interface_map_filters_and_picks_highest_rank() {
-        let mut mem = V5Memory::new("root");
+        let mut mem = EggMind::new("root");
         reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
         mem.apply(
             UnifiedEvent::DefineSpec {
@@ -4074,7 +4154,7 @@ mod v6_tests {
 
         // Validation guards
         assert!(mem
-            .apply(V5Event::RegisterInterface {
+            .apply(EggEvent::RegisterInterface {
                 art_id: "unknown".into(),
                 spec_name: "auth".into(),
                 file: "src/auth.rs".into(),
@@ -4093,7 +4173,7 @@ mod v6_tests {
             Some(spec("auth")),
             vec![],
         );
-        mem.apply(V5Event::RegisterInterface {
+        mem.apply(EggEvent::RegisterInterface {
             art_id: "auth_draft".into(),
             spec_name: "auth".into(),
             file: "src/auth_draft.rs".into(),
@@ -4114,7 +4194,7 @@ mod v6_tests {
             vec![],
         );
         prove_art(&mut mem, "auth_v1", "harness");
-        mem.apply(V5Event::RegisterInterface {
+        mem.apply(EggEvent::RegisterInterface {
             art_id: "auth_v1".into(),
             spec_name: "auth".into(),
             file: "src/auth_v1.rs".into(),
@@ -4139,7 +4219,7 @@ mod v6_tests {
             vec![],
         );
         prove_art(&mut mem, "auth_v2", "harness");
-        mem.apply(V5Event::RegisterInterface {
+        mem.apply(EggEvent::RegisterInterface {
             art_id: "auth_v2".into(),
             spec_name: "auth".into(),
             file: "src/auth_v2.rs".into(),
@@ -4154,7 +4234,7 @@ mod v6_tests {
         );
 
         // Retract auth_v2 -> falls back cleanly to auth_v1!
-        mem.apply(V5Event::RetractArtifact {
+        mem.apply(EggEvent::RetractArtifact {
             art_id: "auth_v2".into(),
             reason: "reverted".into(),
         })
@@ -4168,7 +4248,7 @@ mod v6_tests {
 
     #[test]
     fn v6_pending_verify_leaf_excluded_from_leaves_until_rejected_or_retracted() {
-        let mut mem = V5Memory::new("pending_verify_test");
+        let mut mem = EggMind::new("pending_verify_test");
         for (name, dom, cod) in [
             ("pipe", TyExpr::Unit, schema("Out")),
             ("leaf_a", TyExpr::Unit, schema("Mid")),
@@ -4184,7 +4264,7 @@ mod v6_tests {
             )
             .unwrap();
         }
-        mem.apply(V5Event::DecomposeSpec {
+        mem.apply(EggEvent::DecomposeSpec {
             spec_name: "pipe".into(),
             body: TermExpr::Compose(Box::new(spec("leaf_a")), Box::new(spec("leaf_b"))),
         })
@@ -4282,7 +4362,7 @@ mod v6_tests {
         assert!(s3.frontier.verify.iter().any(|(a, _)| a == "art_a2"));
 
         // 5) Retracting art_a2 -> leaf_a cleanly re-enters leaves!
-        mem.apply(V5Event::RetractArtifact {
+        mem.apply(EggEvent::RetractArtifact {
             art_id: "art_a2".into(),
             reason: "accidental submission".into(),
         })

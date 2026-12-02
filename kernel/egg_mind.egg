@@ -1,26 +1,51 @@
 ;; ============================================================================
-;; Unified v4 Egglog Algebra (`kernel_v4.egg` — Rust / egglog 3.0.0)
+;; # Unified v6 Egglog Olog Kernel (kernel/egg_mind.egg — Rust / egglog 3.0.0)
 ;;
-;; Merges v2 (Swarm Coordination, HTN, OpenBestOf, Two-Tier Trust, Facet Taint)
-;; with   v3 (Typed Refinement E-Graph, Sound Partial Eval, Extensional vs.
-;;            Intensional Interval Epistemics) into ONE coherent algebra:
+;; Single coherent algebraic kernel unifying all 7 planes + v6 cycle algebra:
 ;;
-;;   Plane 1 — Trust & Provenance (v2):
+;;   Plane 1 — Trust & Provenance:
 ;;     Immutable Artifacts -> Facet-Scoped Taint -> Earned Status (0/1/2):
 ;;       0 = Draft/Quarantined (or tainted)
 ;;       1 = Tested  (valid + deterministic `mech` pass on valid harness)
 ;;       2 = Proven  (Tested + independent `critic` != author)
 ;;
-;;   Plane 2 — Cognitive Refinement E-Graph (v3):
+;;   Plane 2 — Cognitive Refinement E-Graph:
 ;;     Functorial `:no-merge` `dom`/`cod` typing + Unified `Term` e-classes
-;;     (`Val=Id < Proven < TestedVal < Tested < Impl < Spec`) + Sound `peval` +
-;;     Extensional `Metric(m, Term)` interval falsification +
+;;     (`Val=Id < Proven < StaleProven < TestedVal < Tested < Impl < Spec`) +
+;;     Sound `peval` + Extensional `Metric(m, Term)` interval falsification +
 ;;     Intensional `perf-lo`/`perf-hi(art, m)` per-artifact SLA metrics.
 ;;
-;;   Plane 3 — Dynamic Coordination & Open Exploration (v2):
+;;   Plane 3 — Dynamic Coordination & Open Exploration:
 ;;     Immutable HTN root + `Explore` + `RefineTerm(Term)` + `RequireTerm(Term, Pred)`
 ;;     + Graded `Gate(ScopedHyp, k)` + `Fallback` + complete `Then` laws
 ;;     + Deterministic `OpenBestOf` + Canonical E-Class Leasing & Orphans.
+;;
+;;   Plane 4 — Static Pre-Spawn Protocol & Workflow Verification:
+;;     Auto-detects `WantDepTerm` slot mismatches against `OpenBestOf` at t=0,
+;;     plus explicit choreography checks: `role-violation`, `missing-pass`,
+;;     `unprojectable-branch`, and head-of-line wait-cycle `deadlock`.
+;;
+;;   Plane 5 — Pre-Merge Patch Commutation & Sheaf Multi-Worktree Gluing:
+;;     Oriented hunk commutation + `ParMerge(p, p)` idempotence + localized
+;;     `patch-conflict` & Sheaf `gluing-obstruction` across worktrees,
+;;     automatically tainting integrating artifacts that merge obstructed pairs.
+;;
+;;   Plane 6 — Provenance Semiring K, Liquid Compositional SLAs & Hazard Mask:
+;;     - Plane 6a: Conservative idempotent `([0,1], max, min, 0, 1)` K-semiring
+;;     - Plane 6b: Compositional `lat`/`mem`/`tput` propagation across `Compose`/`And`
+;;       with pre-test `sla-infeasible` rejection
+;;     - Plane 6c: Blocked-Choice Diagnostic (`choice-blocked`) & Galois-Sound
+;;       `session-hazards` bitmask verified against compact output.
+;;
+;;   Plane 7 — Algebraic Divide-and-Conquer & Cycle Reachability:
+;;     - Plane 7: Type-safe mid-run `spec-decomposed` union (`Compose`/`And`/`App`),
+;;       recursive `active-term` propagation, atomic `frontier-refine-leaf`
+;;       (pending-verify-aware), composite `frontier-integrate`, sub-term
+;;       `frontier-verify`/`revise`, leaf-lease worker liveness, and
+;;       `undecomposed-contender` advisory.
+;;     - Plane 7b: Plan Reachability & Inactive Goal/Term Detection (`plan_reach`,
+;;       `inactive`) powering loud `inactive-goal-lease` / `inactive-spec-submit`
+;;       protocol errors.
 ;; ============================================================================
 
 ;; --- 1. Sorts / Algebraic Datatypes -----------------------------------------
@@ -79,7 +104,7 @@
   (Dead)
   (Explore String)                         ;; Pre-DAG EDA / framing
   (HtnTask String)                         ;; Open-ended dynamically refinable HTN node
-  (RefineTerm Term)                        ;; Bridge to v3: Done when Term is well-typed, Proven, clean
+  (RefineTerm Term)                        ;; Bridge to Plane 2: Done when Term is well-typed, Proven, clean
   (RequireTerm Term String Pred)           ;; Proven Term + concrete artifact (or winner) meets Pred
   (WantDepTerm Term String)                ;; Proven Term whose implementing artifact uses Slot winner
   (Gate Hyp i64)                           ;; Graded epistemic gate (tier >= k)
@@ -92,7 +117,7 @@
 (let $DONE (Done))
 (let $DEAD (Dead))
 
-;; --- 2. Base Input Relations ------------------------------------------------
+;; --- 2. Base Input Relations (Planes 1–3) -----------------------------------
 
 ;; Typing signatures
 (function prop-dom (Prop) Ty :no-merge)
@@ -158,7 +183,7 @@
 (relation worker-goal (String Goal))
 (relation want-sla (String f64 f64))
 
-;; --- 3. Phase 1: Facet-Scoped Taint & Revision-Safe Staleness (`taint`) -----
+;; --- 3. Plane 1: Facet-Scoped Taint & Revision-Safe Staleness (`taint`) -----
 (relation tainted-facet (Artifact String))
 (relation tainted-all (Artifact))
 (relation stale (Artifact))
@@ -196,8 +221,8 @@
 (relation goal-unleased (Goal))
 (relation htn-open (String))
 
-;; --- 5. Earned Two-Tier Trust & Independent Eval Metrics (`trust`) ----------
-;; Connects v2's anti-self-verification trust gate directly to v3's `artifact-status`!
+;; --- 5. Plane 1: Earned Two-Tier Trust & Independent Eval Metrics (`trust`) -
+;; Connects anti-self-verification trust gate directly to `artifact-status`:
 ;;   0 = Draft / tainted
 ;;   1 = Tested (`mech` pass on valid harness)
 ;;   2 = Proven (`mech` on valid harness + independent `critic` != author)
@@ -302,7 +327,7 @@
       ((valid-adjudicated h outcome))
       :ruleset trust)
 
-;; --- 6. Functorial `:no-merge` Typing (`typing`) ----------------------------
+;; --- 6. Plane 2: Functorial `:no-merge` Typing (`typing`) -------------------
 (ruleset typing)
 
 ;; Ensure every artifact claiming `implements` has its `(Impl name)` node instantiated for typing
@@ -359,6 +384,12 @@
 (rule ((= t (And a b)) (= d (dom a)) (= d (dom b)) (= c (cod a)) (= c (cod b)))
       ((set (dom t) d) (set (cod t) c) (well-typed t))
       :ruleset typing)
+(rule ((= t (And a b)) (= da (dom a)) (= db (dom b)) (!= da db))
+      ((type-error t da db))
+      :ruleset typing)
+(rule ((= t (And a b)) (= ca (cod a)) (= cb (cod b)) (!= ca cb))
+      ((type-error t ca cb))
+      :ruleset typing)
 (rule ((= t (App f x)) (= (cod x) (dom f)) (= d (dom x)) (= c (cod f)))
       ((set (dom t) d) (set (cod t) c) (well-typed t))
       :ruleset typing)
@@ -366,7 +397,7 @@
       ((type-error t cx df))
       :ruleset typing)
 
-;; --- 7. Refinement E-Graph Algebra (`algebra` + `verify` + `epistemic` + `peval` + `lattice`) ---
+;; --- 7. Plane 2: Refinement E-Graph Algebra (`algebra`, `verify`, `epistemic`, `peval`, `lattice`) ---
 (ruleset algebra)
 
 (rule ((= w (Spec (PAnd p q))) (well-typed w))
@@ -528,7 +559,7 @@
 (rule ((type-error t _ca _db))
       ((set (status t) 0)) :ruleset lattice)
 
-;; --- 8. Outer Coordination Plane (`reduce` + `rollup` + `close`) ------------
+;; --- 8. Plane 3: Outer Coordination Plane (`reduce`, `rollup`, `close`) -----
 (relation tag-yield (String Artifact))
 (relation selected-winner (String Artifact))
 (function best-choice-score (Choice) f64 :merge (max old new))
@@ -665,6 +696,8 @@
       ((union g $DEAD)) :ruleset close)
 
 ;; --- 9. Quantitative SLA Diagnostics (`planning`) ---------------------------
+;; `perf-sla-achieved` strictly requires Proven (`>= 2`);
+;; `perf-sla-failed` is draft-inclusive (`valid-artifact` and `>= 0`).
 (relation perf-sla-achieved (String f64 f64 String))
 (relation perf-sla-failed (String f64 f64 String f64 f64))
 
@@ -679,19 +712,21 @@
 
 (rule ((want-sla m t_lo t_hi)
        (= l (perf-lo name m)) (= h (perf-hi name m))
-       (>= (artifact-status name) 1)
+       (valid-artifact (ArtId name))
+       (>= (artifact-status name) 0)
        (<= l h) (< l t_lo))
       ((perf-sla-failed m t_lo t_hi name l h))
       :ruleset planning)
 
 (rule ((want-sla m t_lo t_hi)
        (= l (perf-lo name m)) (= h (perf-hi name m))
-       (>= (artifact-status name) 1)
+       (valid-artifact (ArtId name))
+       (>= (artifact-status name) 0)
        (<= l h) (> h t_hi))
       ((perf-sla-failed m t_lo t_hi name l h))
       :ruleset planning)
 
-;; --- 10. Demand-Driven Frontier, Canonical Leasing & Orphans (`frontier`) ---
+;; --- 10. Plane 3: Demand-Driven Frontier, Leasing & Orphans (`frontier`) ----
 (relation active (Goal))
 (relation frontier-explore (String))
 (relation frontier-decompose (String))
@@ -781,3 +816,451 @@
 (rule ((worker-goal w $DEAD)) ((worker-orphaned w)) :ruleset frontier)
 (rule ((worker-goal w1 g) (worker-goal w2 g) (!= w1 w2) (!= g $DONE) (!= g $DEAD))
       ((lease-conflict g w1 w2)) :ruleset frontier)
+
+;; --- 11. Plane 4: Static Workflow & Session Protocol Verification -----------
+(relation slot-bound (String))
+(relation slot-wanted (String))
+(relation slot-unbound (String))                        ;; stratified complement
+(relation proto-error (String String String))           ;; (kind, target, detail)
+
+;; Explicit choreographic checks (optional richer protocol steps)
+(relation proto-step (String String String String String)) ;; (pid, from_role, to_role, msg_kind, payload)
+(relation proto-branch-proj (String String String String)) ;; (pid, role, branch_a_obs, branch_b_obs)
+(relation proto-wait (String String String))            ;; (pid, waiter_role, waited_role)
+(relation proto-wait-reach (String String String))
+(relation proto-has-mech (String))
+(relation proto-ends (String))
+(relation proto-missing-mech-cand (String))             ;; stratified: proto-ends && !proto-has-mech
+
+(ruleset proto)
+
+;; Automatically collect all slots bound by OpenBestOf and wanted by WantDepTerm
+(rule ((= _g (OpenBestOf _d _m slot _c)))
+      ((slot-bound slot))
+      :ruleset proto)
+
+(rule ((= _g (WantDepTerm _t slot)))
+      ((slot-wanted slot))
+      :ruleset proto)
+
+;; Explicit choreography checks:
+;; 1. Self-handoff / self-approval role violation
+(rule ((proto-step pid r r msg _p))
+      ((proto-error "role-violation" pid msg))
+      :ruleset proto)
+
+;; 2. Builder forging Critic pass
+(rule ((proto-step pid "builder" _to "pass_critic" p))
+      ((proto-error "role-violation" pid p))
+      :ruleset proto)
+
+;; 3. Track PassMech presence
+(rule ((proto-step pid _f _t "pass_mech" _p))
+      ((proto-has-mech pid))
+      :ruleset proto)
+
+;; 4. Unprojectable branch on non-participating role -> explicit error
+(rule ((proto-branch-proj pid role obs_a obs_b) (!= obs_a obs_b))
+      ((proto-error "unprojectable-branch" pid role))
+      :ruleset proto)
+
+;; 5. Head-of-line wait-edge cycle -> deadlock (never confuses sequential steps)
+(rule ((proto-wait pid a b))
+      ((proto-wait-reach pid a b))
+      :ruleset proto)
+(rule ((proto-wait-reach pid a b) (proto-wait pid b c))
+      ((proto-wait-reach pid a c))
+      :ruleset proto)
+(rule ((proto-wait-reach pid a a))
+      ((proto-error "deadlock" pid a))
+      :ruleset proto)
+
+(ruleset proto_strat)
+
+(rule ((slot-wanted slot) (slot-unbound slot))
+      ((proto-error "slot-mismatch" slot "WantDep slot never bound by any OpenBestOf"))
+      :ruleset proto_strat)
+
+(rule ((proto-missing-mech-cand pid))
+      ((proto-error "missing-pass" pid "Protocol reaches End without PassMech"))
+      :ruleset proto_strat)
+
+;; --- 12. Plane 5: Pre-Merge Patch Commutation & Sheaf Multi-Worktree Gluing -
+;; Patch hunks attached to artifacts: (art_id, file, sym, start, end) half-open [start, end)
+(relation art-hunk (Artifact String String i64 i64))
+(relation merge-pair (Artifact Artifact))
+(relation patch-conflict (Artifact Artifact String String i64 i64)) ;; (a1, a2, file, sym, ov_start, ov_end)
+(relation patch-pair-conflicted (Artifact Artifact))
+(relation patch-merge-clean (Artifact Artifact))        ;; stratified: merge-pair && !conflicted
+
+;; Sheaf local sections attached to artifacts: (art_id, region, key, val)
+(relation worktree-section (Artifact String String String))
+(relation gluing-obstruction (String Artifact Artifact String String String)) ;; (region, a1, a2, key, v1, v2)
+(relation sheaf-pair-obstructed (Artifact Artifact))
+(relation sheaf-glued (Artifact Artifact))              ;; stratified: merge-pair && !obstructed
+
+;; Cross-pillar merge readiness & automatic taint of obstructed integrations
+(relation merge-ready (Artifact Artifact))
+(relation merge-blocked (Artifact Artifact String))
+
+(ruleset patch_sheaf)
+
+;; Auto-discover merge pairs when an integrating artifact `uses` two distinct valid worktree artifacts
+(rule ((uses _integ a1 _f1) (uses _integ a2 _f2) (!= a1 a2))
+      ((merge-pair a1 a2))
+      :ruleset patch_sheaf)
+
+;; ParMerge(p, p) idempotence — self-merge is ALWAYS clean
+(rule ((merge-pair a a))
+      ((patch-merge-clean a a) (sheaf-glued a a))
+      :ruleset patch_sheaf)
+
+;; Overlapping patch hunks on same file across distinct artifacts -> localized Conflictor
+(rule ((merge-pair a1 a2) (!= a1 a2)
+       (art-hunk a1 file sym1 s1 e1)
+       (art-hunk a2 file _sym2 s2 e2)
+       (< s1 e2) (< s2 e1))
+      ((patch-conflict a1 a2 file sym1 (max s1 s2) (min e1 e2))
+       (patch-pair-conflicted a1 a2))
+      :ruleset patch_sheaf)
+
+;; Sheaf overlap disagreement: two distinct artifacts in a merge-pair disagree on (region, key)
+(rule ((merge-pair a1 a2) (!= a1 a2)
+       (worktree-section a1 reg k v1)
+       (worktree-section a2 reg k v2)
+       (!= v1 v2))
+      ((gluing-obstruction reg a1 a2 k v1 v2)
+       (sheaf-pair-obstructed a1 a2))
+      :ruleset patch_sheaf)
+
+;; Any integrating artifact blindly merging two conflicted or sheaf-obstructed artifacts
+;; is automatically tainted BEFORE `valid-artifact` stratification — blocking premature Done!
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (patch-pair-conflicted a1 a2))
+      ((tainted-all integ) (tainted-facet integ "*")
+       (merge-blocked a1 a2 "patch-conflict"))
+      :ruleset patch_sheaf)
+
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (sheaf-pair-obstructed a1 a2))
+      ((tainted-all integ) (tainted-facet integ "*")
+       (merge-blocked a1 a2 "sheaf-gluing-obstruction"))
+      :ruleset patch_sheaf)
+
+(rule ((merge-pair a1 a2) (patch-pair-conflicted a1 a2))
+      ((merge-blocked a1 a2 "patch-conflict"))
+      :ruleset patch_sheaf)
+
+(rule ((merge-pair a1 a2) (sheaf-pair-obstructed a1 a2))
+      ((merge-blocked a1 a2 "sheaf-gluing-obstruction"))
+      :ruleset patch_sheaf)
+
+(ruleset merge_strat)
+
+(rule ((merge-pair a1 a2) (patch-merge-clean a1 a2) (sheaf-glued a1 a2))
+      ((merge-ready a1 a2))
+      :ruleset merge_strat)
+
+;; --- 13. Plane 6a: Conservative Provenance Semiring K ([0,1], max, min, 0, 1) ---
+(datatype K
+  (KZero)
+  (KOne)
+  (KTok String String i64 f64)      ;; (art_id, facet, tier, conf)
+  (KAdd K K)
+  (KMul K K))
+
+(function prov (Term) K :merge (KAdd old new))
+(function k-tier (K) i64 :merge (max old new))
+(function k-conf (K) f64 :merge (max old new))
+(relation art-conf (String f64))
+(relation term-prov-zero (Term))
+
+(ruleset semiring)
+
+;; Semiring identities & 0-annihilation (no AC/distributivity blow-up!)
+(rewrite (KMul (KZero) _k) (KZero) :ruleset semiring)
+(rewrite (KMul _k (KZero)) (KZero) :ruleset semiring)
+(rewrite (KMul (KOne) k) k :ruleset semiring)
+(rewrite (KMul k (KOne)) k :ruleset semiring)
+(rewrite (KAdd (KZero) k) k :ruleset semiring)
+(rewrite (KAdd k (KZero)) k :ruleset semiring)
+(rewrite (KAdd k k) k :ruleset semiring)
+
+;; Flawed artifact/facet annihilates its provenance token to KZero!
+(rule ((flawed (ArtId name) f _r) (= k (KTok name f _t _c)))
+      ((union k (KZero)))
+      :ruleset semiring)
+(rule ((tainted-all (ArtId name)) (= k (KTok name _f _t _c)))
+      ((union k (KZero)))
+      :ruleset semiring)
+
+;; Seed K-tokens for verified/tested implementing artifacts
+(rule ((implements spec (ArtId name))
+       (= st (artifact-status name))
+       (>= st 1)
+       (art-conf name conf))
+      ((set (prov spec) (KTok name "*" st conf)))
+      :ruleset semiring)
+
+;; Compose & And multiply provenance along sequential/conjunctive edges
+(rule ((= t (Compose a b)) (= ka (prov a)) (= kb (prov b)))
+      ((set (prov t) (KMul ka kb)))
+      :ruleset semiring)
+(rule ((= t (And a b)) (= ka (prov a)) (= kb (prov b)))
+      ((set (prov t) (KMul ka kb)))
+      :ruleset semiring)
+
+;; Conservative idempotent semiring homomorphism (no noisy-OR over-counting):
+;;   KAdd -> (max tier, max conf)
+;;   KMul -> (min tier, min conf)
+(rule ((= k (KZero))) ((set (k-tier k) 0) (set (k-conf k) 0.0)) :ruleset semiring)
+(rule ((= k (KOne)))  ((set (k-tier k) 2) (set (k-conf k) 1.0)) :ruleset semiring)
+(rule ((= k (KTok _a _f t c))) ((set (k-tier k) t) (set (k-conf k) c)) :ruleset semiring)
+(rule ((= k (KMul x y)) (= tx (k-tier x)) (= ty (k-tier y)) (= cx (k-conf x)) (= cy (k-conf y)))
+      ((set (k-tier k) (min tx ty)) (set (k-conf k) (min cx cy)))
+      :ruleset semiring)
+(rule ((= k (KAdd x y)) (= tx (k-tier x)) (= ty (k-tier y)) (= cx (k-conf x)) (= cy (k-conf y)))
+      ((set (k-tier k) (max tx ty)) (set (k-conf k) (max cx cy)))
+      :ruleset semiring)
+
+(rule ((= k (prov t)) (= k (KZero)))
+      ((term-prov-zero t))
+      :ruleset semiring)
+
+;; --- 14. Plane 6b: Liquid Compositional Interval SLA Types ------------------
+;; Quantitative interval bounds on any Term (atomic or composite Compose/And)
+(function t-lat-lo (Term) f64 :merge (max old new))
+(function t-lat-hi (Term) f64 :merge (min old new))
+(function t-mem-lo (Term) f64 :merge (max old new))
+(function t-mem-hi (Term) f64 :merge (min old new))
+(function t-tput-lo (Term) f64 :merge (max old new))
+(function t-tput-hi (Term) f64 :merge (min old new))
+
+;; Target Liquid SLA attached to a Term: (term, max_lat, max_mem, min_tput)
+(relation liquid-sla (Term f64 f64 f64))
+(relation sla-infeasible (Term String))
+(relation liquid-subty-ok (Term))
+
+(ruleset liquid)
+
+;; Compose: lat adds, mem = max (sequential), tput = min (bottleneck)
+(rule ((= t (Compose a b))
+       (= la0 (t-lat-lo a)) (= lb0 (t-lat-lo b))
+       (= la1 (t-lat-hi a)) (= lb1 (t-lat-hi b)))
+      ((set (t-lat-lo t) (+ la0 lb0))
+       (set (t-lat-hi t) (+ la1 lb1)))
+      :ruleset liquid)
+(rule ((= t (Compose a b))
+       (= ma0 (t-mem-lo a)) (= mb0 (t-mem-lo b))
+       (= ma1 (t-mem-hi a)) (= mb1 (t-mem-hi b)))
+      ((set (t-mem-lo t) (max ma0 mb0))
+       (set (t-mem-hi t) (max ma1 mb1)))
+      :ruleset liquid)
+(rule ((= t (Compose a b))
+       (= ta0 (t-tput-lo a)) (= tb0 (t-tput-lo b))
+       (= ta1 (t-tput-hi a)) (= tb1 (t-tput-hi b)))
+      ((set (t-tput-lo t) (min ta0 tb0))
+       (set (t-tput-hi t) (min ta1 tb1)))
+      :ruleset liquid)
+
+;; And: lat = max (parallel), mem adds (concurrent), tput = min
+(rule ((= t (And a b))
+       (= la0 (t-lat-lo a)) (= lb0 (t-lat-lo b))
+       (= la1 (t-lat-hi a)) (= lb1 (t-lat-hi b)))
+      ((set (t-lat-lo t) (max la0 lb0))
+       (set (t-lat-hi t) (max la1 lb1)))
+      :ruleset liquid)
+(rule ((= t (And a b))
+       (= ma0 (t-mem-lo a)) (= mb0 (t-mem-lo b))
+       (= ma1 (t-mem-hi a)) (= mb1 (t-mem-hi b)))
+      ((set (t-mem-lo t) (+ ma0 mb0))
+       (set (t-mem-hi t) (+ ma1 mb1)))
+      :ruleset liquid)
+(rule ((= t (And a b))
+       (= ta0 (t-tput-lo a)) (= tb0 (t-tput-lo b))
+       (= ta1 (t-tput-hi a)) (= tb1 (t-tput-hi b)))
+      ((set (t-tput-lo t) (min ta0 tb0))
+       (set (t-tput-hi t) (min ta1 tb1)))
+      :ruleset liquid)
+
+;; Pre-test infeasibility: best-case guaranteed worse than Liquid SLA -> block & raise epistemic-bad!
+(rule ((liquid-sla t max_lat _max_mem _min_tput) (= l0 (t-lat-lo t)) (> l0 max_lat))
+      ((sla-infeasible t "latency") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+(rule ((liquid-sla t _max_lat max_mem _min_tput) (= m0 (t-mem-lo t)) (> m0 max_mem))
+      ((sla-infeasible t "memory") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+(rule ((liquid-sla t _max_lat _max_mem min_tput) (= th (t-tput-hi t)) (< th min_tput))
+      ((sla-infeasible t "throughput") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+
+;; Liquid subtyping satisfied: worst-case guaranteed within SLA!
+(rule ((liquid-sla t max_lat max_mem min_tput)
+       (= l1 (t-lat-hi t)) (<= l1 max_lat)
+       (= m1 (t-mem-hi t)) (<= m1 max_mem)
+       (= t0 (t-tput-lo t)) (>= t0 min_tput))
+      ((liquid-subty-ok t))
+      :ruleset liquid)
+
+;; --- 15. Plane 7: Algebraic Divide-and-Conquer ------------------------------
+(relation spec-decomposed (String Term))
+(relation term-is-composite (Term))
+(relation term-is-atomic (Term))                        ;; stratified: Spec && !term-is-composite
+(relation term-leased (Term))
+(relation term-unleased (Term))                         ;; stratified: Spec && !term-leased
+(relation term-no-pending-verify (Term))                ;; stratified: Spec && no valid non-stale unverified non-rejected impl
+(relation active-term (Term))
+(relation frontier-refine-leaf (String))
+(relation frontier-integrate (Term))
+(relation undecomposed-contender (String))
+
+(ruleset decompose)
+
+;; Mark composite terms
+(rule ((= t (Compose _a _b))) ((term-is-composite t)) :ruleset decompose)
+(rule ((= t (And _a _b)))     ((term-is-composite t)) :ruleset decompose)
+(rule ((= t (App _f _x)))     ((term-is-composite t)) :ruleset decompose)
+
+;; Type-safe mid-run decomposition
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (well-typed sp) (well-typed body)
+       (= (dom sp) (dom body))
+       (= (cod sp) (cod body)))
+      ((union sp body))
+      :ruleset decompose)
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (= ds (dom sp)) (= db (dom body)) (!= ds db))
+      ((sig-mismatch sp body))
+      :ruleset decompose)
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (= cs (cod sp)) (= cb (cod body)) (!= cs cb))
+      ((sig-mismatch sp body))
+      :ruleset decompose)
+
+(ruleset dc_frontier)
+
+;; Seed active-term from active non-Done/non-Dead Term-bridged goals
+(rule ((= g (RefineTerm t)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+
+;; Propagate active-term recursively down composite terms
+(rule ((active-term t) (= t (Compose a b)))
+      ((active-term a) (active-term b))
+      :ruleset dc_frontier)
+(rule ((active-term t) (= t (And a b)))
+      ((active-term a) (active-term b))
+      :ruleset dc_frontier)
+(rule ((active-term t) (= t (App f x)))
+      ((active-term f) (active-term x))
+      :ruleset dc_frontier)
+
+;; Atomic leaf specs ready for parallel refinement (excludes specs already awaiting verification)
+(rule ((active-term t) (= t (Spec (Atom s)))
+       (term-is-atomic t) (< (status t) 2) (term-unleased t)
+       (term-no-pending-verify t))
+      ((frontier-refine-leaf s))
+      :ruleset dc_frontier)
+
+;; Composite contender/consumer whose leaves are all Proven & clean -> ready for integration & eval_perf
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD)
+       (term-is-composite t) (= (status t) 2) (= (epistemic-bad t) 0) (goal-unleased g))
+      ((frontier-integrate t))
+      :ruleset dc_frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD)
+       (term-is-composite t) (= (status t) 2) (= (epistemic-bad t) 0) (goal-unleased g))
+      ((frontier-integrate t))
+      :ruleset dc_frontier)
+
+;; Verify & revise artifacts implementing ANY active sub-term (including leaves!)
+(rule ((active-term t) (implements t a) (valid-artifact a) (not-stale a)
+       (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify a t))
+      :ruleset dc_frontier)
+(rule ((active-term t) (< (status t) 2) (review-rejected a t fb) (valid-artifact a) (not-stale a))
+      ((frontier-revise a t fb))
+      :ruleset dc_frontier)
+
+;; Worker liveness on leaf RefineTerm leases (guarded against $DONE/$DEAD e-class contagion)
+(rule ((worker-goal w g) (= g (RefineTerm t)) (!= g $DONE) (!= g $DEAD)
+       (active-term t) (< (status t) 2))
+      ((worker-live w))
+      :ruleset dc_frontier)
+
+;; Host-agnostic advisory: active OpenBestOf candidate still atomic and unproven (non-blocking)
+(rule ((= g (OpenBestOf _d _m _slot c)) (active g) (!= g $DONE) (!= g $DEAD)
+       (valid-candidate c _aid sub _tag)
+       (= sub (RequireTerm t _rtag _p))
+       (!= sub $DONE) (!= sub $DEAD)
+       (= t (Spec (Atom s)))
+       (term-is-atomic t)
+       (< (status t) 2))
+      ((undecomposed-contender s))
+      :ruleset dc_frontier)
+
+;; --- 16. Plane 7b: Cycle Reachability & Inactive Goal/Term Detection --------
+(relation plan-goal (Goal))
+(relation inactive-goal (Goal))
+(relation inactive-term (Term))
+
+(ruleset plan_reach)
+(rule ((root-goal g)) ((plan-goal g)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (GAnd a b)))     ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (GOr a b)))      ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (Fallback a b))) ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (Then a b)))     ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (HtnTask hid)) (valid-refines hid _pid sub))
+      ((plan-goal sub)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (OpenBestOf _d _m _slot c)) (valid-candidate c _aid sub _tag))
+      ((plan-goal sub)) :ruleset plan_reach)
+
+(ruleset inactive)
+(rule ((inactive-goal g) (= g (RefineTerm t)))         ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-goal g) (= g (RequireTerm t _tag _p))) ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-goal g) (= g (WantDepTerm t _slot)))  ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-term t) (= t (Compose a b))) ((inactive-term a) (inactive-term b)) :ruleset inactive)
+(rule ((inactive-term t) (= t (And a b)))     ((inactive-term a) (inactive-term b)) :ruleset inactive)
+(rule ((inactive-term t) (= t (App f x)))     ((inactive-term f) (inactive-term x)) :ruleset inactive)
+
+;; --- 17. Plane 6c: Blocked-Choice Diagnostic & Galois Hazard Mask -----------
+(relation choice-blocked (Choice))
+;; Bitmask: 1=open_frontier, 2=contradiction/flaky, 4=sla_infeasible/type_err,
+;;          8=patch_conflict/sheaf_obstruction, 16=proto_error, 32=choice_blocked
+(function session-hazards (i64) i64 :merge (| old new))
+
+(ruleset hazards)
+
+(rule ((final-pass p) (= g (OpenBestOf _d _m _slot c))
+       (active g)
+       (!= g $DONE) (!= g $DEAD)
+       (choice-closed c)
+       (= (& (choice-state p c) 2) 2))
+      ((choice-blocked c))
+      :ruleset hazards)
+
+;; Seed session-hazards(0) = 0
+(rule ((final-pass _p)) ((set (session-hazards 0) 0)) :ruleset hazards)
+
+(rule ((frontier-explore _t))        ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-decompose _h))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-refine _t))         ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-refine-leaf _s))    ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-integrate _t))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-verify _a _t))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-revise _a _t _fb))  ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((contradicted _t))            ((set (session-hazards 0) 2))  :ruleset hazards)
+(rule ((perf-contradicted _a _m))    ((set (session-hazards 0) 2))  :ruleset hazards)
+(rule ((sla-infeasible _t _r))       ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((type-error _t _a _b))        ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((sig-mismatch _a _b))         ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((patch-conflict _a _b _f _s _l _h)) ((set (session-hazards 0) 8)) :ruleset hazards)
+(rule ((gluing-obstruction _r _a _b _k _v1 _v2)) ((set (session-hazards 0) 8)) :ruleset hazards)
+(rule ((proto-error _k _t _d))       ((set (session-hazards 0) 16)) :ruleset hazards)
+(rule ((choice-blocked _c))          ((set (session-hazards 0) 32)) :ruleset hazards)
