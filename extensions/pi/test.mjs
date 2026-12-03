@@ -1191,28 +1191,27 @@ async function testV6Upgrades() {
     assert.ok(snapHeavy.length <= 1500, `heavy snapshot exceeded 1500 chars: ${snapHeavy.length}`);
     assert.match(snapHeavy, /## Lease Handles \(for egg_lease target\)/, 'Lease Handles section must NEVER be starved');
 
-    // 11. Zero-Token Post-Compaction State Card (idle + mid-loop + no double injection + env guard)
-    // 11a. Idle `/compact` -> queues pendingCompactCard -> delivered on first before_agent_start only
+    // 11. Zero-Token Post-Compaction State Card (immediate idle + mid-loop + fallback without sendMessage + env guard)
+    // 11a. Idle `/compact` with `pi.sendMessage` -> delivers IMMEDIATELY right after compaction, no duplicate on before_agent_start
     await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
-    assert.equal(sentMessages.length, 0, 'idle session_compact must NOT call sendMessage directly');
-    const firstTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
-    assert.ok(firstTurn?.message, 'first before_agent_start after idle compact must return state card');
-    assert.equal(firstTurn.message.customType, 'egg-memory:state-card');
-    assert.equal(firstTurn.message.display, false);
-    assert.ok(firstTurn.message.content.length <= 1500, `state card exceeded 1500 chars: ${firstTurn.message.content.length}`);
-    assert.match(firstTurn.message.content, /Guardrail: Stay in coordinator role/);
-    assert.match(firstTurn.message.content, /Proven Interfaces:.*shared_core/);
-    assert.match(firstTurn.message.content, /## Lease Handles/);
-    const secondTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
-    assert.equal(secondTurn, undefined, 'second before_agent_start must NOT double-inject state card');
+    assert.equal(sentMessages.length, 1, 'idle session_compact with sendMessage must deliver immediately');
+    assert.equal(sentMessages[0].opts?.triggerTurn, false);
+    assert.equal(sentMessages[0].msg?.customType, 'egg-memory:state-card');
+    assert.equal(sentMessages[0].msg?.display, false);
+    assert.ok(sentMessages[0].msg.content.length <= 1500, `state card exceeded 1500 chars: ${sentMessages[0].msg.content.length}`);
+    assert.match(sentMessages[0].msg.content, /Guardrail: Stay in coordinator role/);
+    assert.match(sentMessages[0].msg.content, /Proven Interfaces:.*shared_core/);
+    assert.match(sentMessages[0].msg.content, /## Lease Handles/);
+    const afterIdleCompact = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
+    assert.equal(afterIdleCompact, undefined, 'before_agent_start must NOT double-inject after immediate sendMessage');
 
     // 11b. Mid-loop compaction -> calls sendMessage(steer) immediately -> before_agent_start returns undefined
     await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
-    assert.equal(sentMessages.length, 1, 'mid-loop session_compact must deliver via pi.sendMessage');
-    assert.equal(sentMessages[0].opts?.deliverAs, 'steer');
-    assert.equal(sentMessages[0].opts?.triggerTurn, false);
-    assert.equal(sentMessages[0].msg?.customType, 'egg-memory:state-card');
-    assert.ok(sentMessages[0].msg.content.length <= 1500);
+    assert.equal(sentMessages.length, 2, 'mid-loop session_compact must deliver via pi.sendMessage');
+    assert.equal(sentMessages[1].opts?.deliverAs, 'steer');
+    assert.equal(sentMessages[1].opts?.triggerTurn, false);
+    assert.equal(sentMessages[1].msg?.customType, 'egg-memory:state-card');
+    assert.ok(sentMessages[1].msg.content.length <= 1500);
     const afterMidLoop = await pi._handlers.get('before_agent_start')?.({}, busyCtx);
     assert.equal(afterMidLoop, undefined, 'no double injection after mid-loop sendMessage');
 
@@ -1222,7 +1221,7 @@ async function testV6Upgrades() {
     await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
     const disabledTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
     delete process.env.EGG_DISABLE_COMPACT_CARD;
-    assert.equal(sentMessages.length, 1, 'EGG_DISABLE_COMPACT_CARD=1 must suppress sendMessage');
+    assert.equal(sentMessages.length, 2, 'EGG_DISABLE_COMPACT_CARD=1 must suppress sendMessage');
     assert.equal(disabledTurn, undefined, 'EGG_DISABLE_COMPACT_CARD=1 must suppress before_agent_start card');
 
     // 12. `egg_observe(retract)` emits RetractArtifact + cleans interfaces.json and harnesses.json
@@ -1426,10 +1425,367 @@ async function testQFleetReplayHandlesZeroStarvation() {
   );
 }
 
+// ============================================================================
+// Suite 7: v0.6.1 Fixes (Reject Auto-Infer & Explore FlagFlaw & No-Clobber Spill,
+//          Submit Auto-Inherit dom/cod, Immediate Compaction Card + Fallback,
+//          Frontier Leaf Handle Prioritization, Clear egg_decompose Signature Error,
+//          Retract Restores Pruned leaf:* and explore:* Handles)
+// ============================================================================
+async function testV061Fixes() {
+  const pkg = JSON.parse(readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '0.6.1', 'package.json version must be 0.6.1');
+
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v061-'));
+  try {
+    const { pi, tools, sentMessages } = makeMockPi();
+    const idleCtx = { cwd: projectRoot, hasUI: false, isIdle: () => true };
+    const busyCtx = { cwd: projectRoot, hasUI: false, isIdle: () => false };
+    pi._handlers.get('session_start')?.({}, idleCtx);
+
+    const stateFile = path.join(projectRoot, '.egg-memory', 'state.jsonl');
+    const handlesFile = path.join(projectRoot, '.egg-memory', 'handles.json');
+    const rejectionsDir = path.join(projectRoot, '.egg-memory', 'rejections');
+
+    const readEvents = () =>
+      readFileSync(stateFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+
+    // Setup workflow with Explore + OpenBestOf + staged contender sharing `mock_fleet`
+    await call(tools, idleCtx, 'egg_init', {
+      root_idea: 'v061_goal',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'router_stage', dom: 'FleetEnv', cod: 'FleetOut' },
+      ],
+      slas: [{ metric: 'tests_passed', min_lo: 1, max_hi: 1000 }],
+    });
+    await call(tools, idleCtx, 'egg_plan_workflow', {
+      plan_id: 'plan_061',
+      steps: [
+        { kind: 'explore', topic: 'telemetry_and_engines' },
+        { kind: 'best_of', choice: 'fleet_arch', slot: 'best_fleet', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+
+    // --- Fix #1a: Reject Explore report WITHOUT target (auto-infers Explore -> FlagFlaw, Explore stays open!) ---
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'exp_telemetry_v1',
+      author: 'explorer',
+      kind: 'report',
+      topic: 'telemetry_and_engines',
+    });
+    const sAfterExpReject = await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'exp_telemetry_v1',
+      feedback: 'Missing live p99 latency breakdown across engine backends',
+    });
+    assert.match(sAfterExpReject, /^- explore\s*:.*telemetry_and_engines/m, 'Explore topic must stay open after rejection');
+    const expFlawEv = readEvents().find((e) => e.event === 'FlagFlaw' && e.art_id === 'exp_telemetry_v1');
+    assert.ok(expFlawEv, 'rejecting an Explore report without target must emit FlagFlaw');
+    assert.equal(expFlawEv.facet, '*');
+    assert.match(expFlawEv.reason, /Missing live p99 latency breakdown/);
+
+    // Also test explicit `target: "explore:telemetry_and_engines"` on a second untagged draft report
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'exp_telemetry_v1b',
+      author: 'explorer',
+      kind: 'report',
+    });
+    const sAfterExplicitExpReject = await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'exp_telemetry_v1b',
+      target: 'explore:telemetry_and_engines',
+      feedback: 'Still missing queue depth telemetry',
+    });
+    assert.match(sAfterExplicitExpReject, /^- explore\s*:.*telemetry_and_engines/m);
+    assert.ok(
+      readEvents().some((e) => e.event === 'FlagFlaw' && e.art_id === 'exp_telemetry_v1b' && e.facet === '*'),
+      'reject with target="explore:<topic>" must emit FlagFlaw'
+    );
+
+    // Close Explore with a revised v2 report so OpenBestOf opens
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'exp_telemetry_v2',
+      author: 'explorer',
+      kind: 'report',
+      topic: 'telemetry_and_engines',
+    });
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'pass_critic',
+      art_id: 'exp_telemetry_v2',
+      actor: 'critic',
+    });
+
+    // Register staged contender sharing `mock_fleet`
+    await call(tools, idleCtx, 'egg_add_contender', {
+      choice: 'fleet_arch',
+      approach_id: 'alpha',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'alpha_engine', dom: 'FleetEnv', cod: 'FleetOut' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+
+    // --- Fix #1b: Validation BEFORE writing spill files (zero spill files on failed reject!) ---
+    const longRejectMsg =
+      'Detailed critic rejection report that definitely exceeds one hundred and twenty characters so it would normally trigger a spill file on disk if validation did not run first.';
+    assert.ok(longRejectMsg.length > 120);
+
+    // Case D1: omitted target on unknown artifact -> fails BEFORE writing spill file!
+    const ghostErr = await callExpectError(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'ghost_artifact_404',
+      feedback: longRejectMsg,
+    });
+    assert.match(ghostErr, /not found in state\.jsonl/);
+    assert.ok(
+      !existsSync(path.join(rejectionsDir, 'ghost_artifact_404.md')),
+      'failed reject on unknown artifact must write ZERO spill files'
+    );
+
+    // Case D2: omitted target on artifact with neither implements nor Explore topic -> fails BEFORE writing spill file!
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'untagged_misc_art',
+      author: 'builder',
+    });
+    const noInferErr = await callExpectError(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'untagged_misc_art',
+      feedback: longRejectMsg,
+    });
+    assert.match(noInferErr, /cannot auto-infer target/);
+    assert.ok(
+      !existsSync(path.join(rejectionsDir, 'untagged_misc_art.md')),
+      'failed reject on non-implements/non-explore artifact must write ZERO spill files'
+    );
+
+    // Invalid bare target not in definedSpecs -> fails BEFORE writing spill file!
+    const badBareErr = await callExpectError(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'untagged_misc_art',
+      target: 'not_a_defined_spec',
+      feedback: longRejectMsg,
+    });
+    assert.match(badBareErr, /bare identifier "not_a_defined_spec"/);
+    assert.ok(
+      !existsSync(path.join(rejectionsDir, 'untagged_misc_art.md')),
+      'failed reject with invalid target must write ZERO spill files'
+    );
+
+    // --- Fix #2: `egg_submit` with `implements: "leaf:mock_fleet"` and OMITTED `dom`/`cod` auto-inherits `Unit -> FleetEnv`! ---
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'mock_fleet_v1',
+      author: 'builder',
+      implements: 'leaf:mock_fleet',
+    });
+    const regMockFleet = readEvents().find(
+      (e) => e.event === 'RegisterArtifact' && e.record?.id === 'mock_fleet_v1'
+    );
+    assert.ok(regMockFleet, 'mock_fleet_v1 must be registered');
+    assert.equal(regMockFleet.record.dom, 'Unit', 'dom must auto-inherit "Unit" from defined spec mock_fleet');
+    assert.deepEqual(
+      regMockFleet.record.cod,
+      { Schema: 'FleetEnv' },
+      'cod must auto-inherit { Schema: "FleetEnv" } from defined spec mock_fleet'
+    );
+    assert.deepEqual(regMockFleet.record.implements, { SpecAtom: 'mock_fleet' });
+
+    // --- Fix #1c: Reject implementing leaf artifact WITHOUT target (auto-infers implements) + bare spec name + never clobber existing report_path! ---
+    const existingAuditRel = 'docs/critic_audit_mock_fleet.md';
+    const existingAuditAbs = path.join(projectRoot, existingAuditRel);
+    const originalAuditContent = '# Full Critic Audit Report\n\nDo not clobber this detailed 50-line audit!\n';
+    mkdirSync(path.dirname(existingAuditAbs), { recursive: true });
+    writeFileSync(existingAuditAbs, originalAuditContent, 'utf8');
+
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'mock_fleet_v1',
+      feedback: longRejectMsg,
+      report_path: existingAuditRel,
+    });
+    // Existing file MUST NOT be overwritten!
+    assert.equal(
+      readFileSync(existingAuditAbs, 'utf8'),
+      originalAuditContent,
+      'egg_verify(reject) must NEVER overwrite an existing report_path file'
+    );
+    const autoInferRejectEv = readEvents().find(
+      (e) => e.event === 'RejectReview' && e.art_id === 'mock_fleet_v1'
+    );
+    assert.ok(autoInferRejectEv, 'reject without target on leaf artifact must emit RejectReview');
+    assert.deepEqual(autoInferRejectEv.target, { SpecAtom: 'mock_fleet' });
+    assert.ok(autoInferRejectEv.feedback.length <= 120);
+    assert.match(autoInferRejectEv.feedback, /\[docs\/critic_audit_mock_fleet\.md\]$/);
+
+    // Bare spec name ("mock_fleet") auto-prefixes "spec:"!
+    await call(tools, idleCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'mock_fleet_v1',
+      target: 'mock_fleet',
+      feedback: 'Fix timeout jitter handling',
+    });
+    const bareSpecRejectEv = readEvents().find(
+      (e) =>
+        e.event === 'RejectReview' &&
+        e.art_id === 'mock_fleet_v1' &&
+        e.feedback === 'Fix timeout jitter handling'
+    );
+    assert.ok(bareSpecRejectEv, 'bare spec name target must auto-prefix spec: and emit RejectReview');
+    assert.deepEqual(bareSpecRejectEv.target, { SpecAtom: 'mock_fleet' });
+
+    // Prove revised mock_fleet_v2 (also omitting dom/cod!) -> unions with Proven and disappears from frontier leaves!
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'mock_fleet_v2',
+      author: 'builder',
+      implements: 'leaf:mock_fleet',
+    });
+    const sMockFleetProven = await call(tools, idleCtx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'mock_fleet_v2',
+      actor: 'critic',
+    });
+    const leavesLineAfterAutoInherit = sMockFleetProven.split('\n').find((l) => /^- leaves\s*:/.test(l)) || '';
+    assert.doesNotMatch(
+      leavesLineAfterAutoInherit,
+      /mock_fleet/,
+      'auto-inherited dom/cod artifact must union with Proven and clear mock_fleet from leaves'
+    );
+    let handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok(!('leaf:mock_fleet' in handles), 'proven leaf:mock_fleet should be pruned before retract test');
+
+    // --- Fix #6: `egg_observe(retract)` restores pruned `leaf:<spec>` AND `explore:<topic>` handles! ---
+    await call(tools, idleCtx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'mock_fleet_v2',
+      reason: 'found flaky timing bug',
+    });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok('leaf:mock_fleet' in handles, 'retract must restore pruned leaf:mock_fleet handle');
+    assert.deepEqual(handles['leaf:mock_fleet'].goal, { RefineTerm: { SpecAtom: 'mock_fleet' } });
+    assert.equal(handles['leaf:mock_fleet'].implements, 'spec:mock_fleet');
+    assert.equal(handles['leaf:mock_fleet'].dom, 'Unit');
+    assert.equal(handles['leaf:mock_fleet'].cod, 'FleetEnv');
+    assert.equal(handles['leaf:mock_fleet'].plan_id, 'plan_061');
+
+    // Also verify retracting an Explore report restores pruned `explore:<topic>` handle!
+    assert.ok(!('explore:telemetry_and_engines' in handles), 'proven explore handle was pruned');
+    await call(tools, idleCtx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'exp_telemetry_v2',
+      reason: 'telemetry metrics outdated',
+    });
+    handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    assert.ok(
+      'explore:telemetry_and_engines' in handles,
+      'retract must restore pruned explore:telemetry_and_engines handle'
+    );
+    assert.deepEqual(handles['explore:telemetry_and_engines'].goal, { Explore: 'telemetry_and_engines' });
+    assert.equal(handles['explore:telemetry_and_engines'].plan_id, 'plan_061');
+
+    // --- Fix #5b: Crystal-clear `expected dom -> cod` on `egg_decompose` signature mismatch ---
+    const decompSigErr = await callExpectError(tools, idleCtx, 'egg_decompose', {
+      spec_name: 'router_stage',
+      stages: [
+        { name: 'rs_a', dom: 'WrongStart', cod: 'MidStage' },
+        { name: 'rs_b', dom: 'MidStage', cod: 'WrongEnd' },
+      ],
+    });
+    assert.match(
+      decompSigErr,
+      /spec "router_stage" has signature "FleetEnv -> FleetOut", but your stages produce "WrongStart -> WrongEnd"\. Start stages\[0\]\.dom with "FleetEnv" and end stages\[last\]\.cod with "FleetOut"\./
+    );
+
+    // --- Fix #5a: Immediate post-compaction state card via `pi.sendMessage` AND fallback when `pi.sendMessage` is absent ---
+    // 1) With `pi.sendMessage` available (idle AND busy): delivers immediately, NO duplicate on before_agent_start!
+    await pi._handlers.get('session_compact')?.({ reason: 'auto' }, idleCtx);
+    assert.equal(sentMessages.length, 1, 'session_compact must immediately sendMessage when available');
+    assert.equal(sentMessages[0].msg.customType, 'egg-memory:state-card');
+    assert.equal(sentMessages[0].msg.display, false);
+    assert.equal(sentMessages[0].opts.triggerTurn, false);
+    assert.equal(
+      await pi._handlers.get('before_agent_start')?.({}, idleCtx),
+      undefined,
+      'before_agent_start must not duplicate state card after immediate sendMessage'
+    );
+
+    await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
+    assert.equal(sentMessages.length, 2);
+    assert.equal(sentMessages[1].opts.deliverAs, 'steer');
+    assert.equal(await pi._handlers.get('before_agent_start')?.({}, busyCtx), undefined);
+
+    // 2) Without `pi.sendMessage` (legacy / mock Pi): falls back cleanly to `before_agent_start` (once only!)
+    const noSendHandlers = new Map();
+    const noSendPi = {
+      events: new EventEmitter(),
+      on(name, fn) { noSendHandlers.set(name, fn); },
+      registerTool() {},
+      registerCommand() {},
+    };
+    registerEggMemory(noSendPi);
+    noSendHandlers.get('session_start')?.({}, idleCtx);
+    await noSendHandlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
+    const fallbackCard = await noSendHandlers.get('before_agent_start')?.({}, idleCtx);
+    assert.ok(fallbackCard?.message, 'when pi.sendMessage is absent, before_agent_start must deliver state card');
+    assert.equal(fallbackCard.message.customType, 'egg-memory:state-card');
+    assert.equal(fallbackCard.message.display, false);
+    assert.ok(fallbackCard.message.content.length <= 1500);
+    assert.equal(
+      await noSendHandlers.get('before_agent_start')?.({}, idleCtx),
+      undefined,
+      'fallback state card must only fire once'
+    );
+
+    // --- Fix #5c: Open frontier `leaf:*` handles prioritized FIRST (never buried under `(+N more handles)`) ---
+    // Re-close explore so `mock_fleet` and `alpha_engine` are active frontier leaves, then flood handles.json with 15 non-frontier leaves first!
+    await call(tools, idleCtx, 'egg_submit', {
+      id: 'exp_telemetry_v3',
+      author: 'explorer',
+      kind: 'report',
+      topic: 'telemetry_and_engines',
+    });
+    await call(tools, idleCtx, 'egg_verify', { action: 'pass_critic', art_id: 'exp_telemetry_v3', actor: 'critic' });
+
+    const flooded = { _active_plan: 'plan_061' };
+    for (let i = 1; i <= 15; i++) {
+      flooded[`leaf:decoy_leaf_${String(i).padStart(2, '0')}`] = {
+        goal: { RefineTerm: { SpecAtom: `decoy_leaf_${String(i).padStart(2, '0')}` } },
+        implements: `spec:decoy_leaf_${String(i).padStart(2, '0')}`,
+        spec: `decoy_leaf_${String(i).padStart(2, '0')}`,
+        plan_id: 'plan_061',
+        dom: 'Unit',
+        cod: 'DecoyOut',
+      };
+    }
+    const curHandles = JSON.parse(readFileSync(handlesFile, 'utf8'));
+    Object.assign(flooded, curHandles);
+    writeFileSync(handlesFile, JSON.stringify(flooded, null, 2) + '\n', 'utf8');
+
+    const snapPrioritized = await call(tools, idleCtx, 'egg_next_step');
+    const handlesSection = snapPrioritized.split('## Lease Handles (for egg_lease target)')[1] || '';
+    assert.match(handlesSection, /`leaf:mock_fleet`/, 'open frontier leaf:mock_fleet must be prioritized FIRST');
+    assert.match(handlesSection, /`leaf:alpha_engine`/, 'open frontier leaf:alpha_engine must be prioritized FIRST');
+    const mockIdx = handlesSection.indexOf('`leaf:mock_fleet`');
+    const decoyIdx = handlesSection.indexOf('`leaf:decoy_leaf_01`');
+    assert.ok(
+      mockIdx !== -1 && (decoyIdx === -1 || mockIdx < decoyIdx),
+      'open frontier leaf handles must appear strictly ahead of non-frontier leaf handles'
+    );
+
+    console.log('PASS [Suite 7]: v0.6.1 fixes (reject auto-infer/Explore FlagFlaw/no-clobber spill, submit auto-inherit dom/cod, immediate compact card + fallback, frontier leaf priority, clear egg_decompose signature error, retract handle restoration)');
+  } finally {
+    delete process.env.EGG_DISABLE_COMPACT_CARD;
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
 await testV4Compatibility();
 await testDivideAndConquer();
 await testValidationAndAndCombinator();
 await testV51DogfoodRegressions();
 await testV6Upgrades();
 await testQFleetReplayHandlesZeroStarvation();
+await testV061Fixes();
 console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');

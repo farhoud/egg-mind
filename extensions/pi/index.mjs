@@ -1,5 +1,5 @@
 /**
- * egg-mind Pi Extension (`egg-mind-pi` v0.6.0)
+ * egg-mind Pi Extension (`egg-mind-pi` v0.6.1)
  *
  * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
  *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`).
@@ -37,6 +37,7 @@ import {
   leasesPath,
   memoryDir,
   pruneHandles,
+  readActivePlan,
   readActiveSlas,
   readArtifactMeta,
   readDefinedSpecs,
@@ -52,6 +53,7 @@ import {
 } from './lib/state.mjs';
 import {
   buildCompactionStateCard,
+  extractFrontierLeaves,
   fail,
   formatHandlesSection,
   formatInterfacesSection,
@@ -68,6 +70,7 @@ export {
   buildGoal,
   buildPred,
   buildSizeAdvisory,
+  extractFrontierLeaves,
   formatHandlesSection,
   formatInterfacesSection,
   nextStepWithHandles,
@@ -96,21 +99,29 @@ export default function registerEggMemory(pi) {
       const root = resolveRoot(ctx, cwd);
       if (process.env.EGG_DISABLE_COMPACT_CARD === '1' || !hasState(root)) return;
       const reason = event?.reason || 'compact';
-      if (!ctx?.isIdle?.() && typeof pi.sendMessage === 'function') {
-        pendingCompactCard = null;
+      if (typeof pi.sendMessage === 'function') {
         const card = await buildCompactionStateCard(root, reason);
-        pi.sendMessage(
-          {
-            customType: 'egg-memory:state-card',
-            content: card,
-            display: false,
-            details: { reason },
-          },
-          { triggerTurn: false, deliverAs: 'steer' }
-        );
-      } else {
-        pendingCompactCard = { reason: event?.reason || 'manual' };
+        try {
+          const opts = ctx?.isIdle?.()
+            ? { triggerTurn: false }
+            : { triggerTurn: false, deliverAs: 'steer' };
+          pi.sendMessage(
+            {
+              customType: 'egg-memory:state-card',
+              content: card,
+              display: false,
+              details: { reason },
+            },
+            opts
+          );
+          pendingCompactCard = null;
+          return;
+        } catch {
+          pendingCompactCard = { reason };
+          return;
+        }
       }
+      pendingCompactCard = { reason };
     } catch {
       /* Never disrupt compaction if state card generation fails. */
     }
@@ -985,8 +996,8 @@ export default function registerEggMemory(pi) {
           enum: ['impl', 'harness', 'report'],
           description: 'Optional artifact kind ("impl", "harness", or "report"). Harness artifacts require oracle_verified: true on egg_verify when active SLAs exist.',
         },
-        dom: { type: 'string', description: 'Optional input type schema.' },
-        cod: { type: 'string', description: 'Optional output type schema.' },
+        dom: { type: 'string', description: 'Optional input type schema (auto-inherited from implements spec if omitted).' },
+        cod: { type: 'string', description: 'Optional output type schema (auto-inherited from implements spec if omitted).' },
         implements: {
           type: 'string',
           description:
@@ -1052,22 +1063,38 @@ export default function registerEggMemory(pi) {
           const rawImpl = String(args.implements).trim();
           if (rawImpl) {
             const handles = readJsonFile(handlesPath(root), {});
-            const matched =
+            let matched;
+            if (
               !rawImpl.startsWith('_') &&
               Object.prototype.hasOwnProperty.call(handles, rawImpl) &&
               typeof handles[rawImpl]?.implements === 'string' &&
               handles[rawImpl].implements.trim()
-                ? handles[rawImpl].implements.trim()
-                : rawImpl;
+            ) {
+              matched = handles[rawImpl].implements.trim();
+            } else if (rawImpl.startsWith('leaf:')) {
+              matched = `spec:${stripSpecPrefix(rawImpl.slice('leaf:'.length), 'egg_submit.implements')}`;
+            } else {
+              matched = rawImpl;
+            }
             resolvedImplements = parseTermExpr(matched);
+          }
+        }
+        let dom = typeof args.dom === 'string' && args.dom.trim() ? parseTy(args.dom) : null;
+        let cod = typeof args.cod === 'string' && args.cod.trim() ? parseTy(args.cod) : null;
+        if (typeof resolvedImplements?.SpecAtom === 'string') {
+          const definedSpecs = readDefinedSpecs(root);
+          const specSig = definedSpecs.get(resolvedImplements.SpecAtom);
+          if (specSig) {
+            if (!dom) dom = parseTy(specSig.dom);
+            if (!cod) cod = parseTy(specSig.cod);
           }
         }
         const record = {
           id,
           author,
           content_sha: contentSha,
-          dom: args.dom ? parseTy(args.dom) : null,
-          cod: args.cod ? parseTy(args.cod) : null,
+          dom,
+          cod,
           implements: resolvedImplements,
           uses: (args.uses || []).map((u) => [u.parent, u.facet || '*']),
           perf_metrics: (args.perf_metrics || []).map((m, idx) => [
@@ -1175,7 +1202,7 @@ export default function registerEggMemory(pi) {
     name: 'egg_verify',
     label: 'Verify or Score Artifact',
     description:
-      'Record verification checks or independent evaluation metrics: pass_mech (tests passed -> status=1), pass_critic (independent reviewer != author -> closes Explore reports, or pairs with pass_mech for status=2/Proven), pass_both (atomically records BOTH pass_mech + pass_critic in one call when critic ran tests AND audited code — still enforces critic != author), eval_perf (independent metric), or reject. Inside a subzero child, actor is stamped from SUBZERO_AGENT_NAME to prevent self-verification.',
+      'Record verification checks or independent evaluation metrics: pass_mech (tests passed -> status=1), pass_critic (independent reviewer != author -> closes Explore reports, or pairs with pass_mech for status=2/Proven), pass_both (atomically records BOTH pass_mech + pass_critic in one call when critic ran tests AND audited code — still enforces critic != author), eval_perf (independent metric), or reject (target optional — auto-inferred from artifact implements or Explore topic; Explore rejections cleanly taint via FlagFlaw). Inside a subzero child, actor is stamped from SUBZERO_AGENT_NAME to prevent self-verification.',
     parameters: {
       type: 'object',
       properties: {
@@ -1187,9 +1214,16 @@ export default function registerEggMemory(pi) {
         lo: { type: 'number' },
         hi: { type: 'number' },
         notes: { type: 'string', description: 'Optional measurement notes/context (never put prose inside metric).' },
-        target: { type: 'string', description: 'Target Term DSL (for reject).' },
+        target: {
+          type: 'string',
+          description:
+            'Optional for reject (auto-inferred from artifact implements or Explore topic). Accepts Term DSL ("spec:foo"), bare spec name ("foo"), handle ("leaf:foo"), or "explore:<topic>".',
+        },
         feedback: { type: 'string', description: 'Actionable revision feedback (for reject; auto-spilled to report_path if >120 chars).' },
-        report_path: { type: 'string', description: 'Optional file path to spill long (>120 char) rejection feedback.' },
+        report_path: {
+          type: 'string',
+          description: 'Optional file path to spill long (>120 char) rejection feedback (existing files are referenced without overwriting).',
+        },
         oracle_verified: {
           type: 'boolean',
           description: 'Required true for harness artifacts when active SetSla bounds exist, attesting all SLA bounds are simultaneously satisfiable.',
@@ -1316,18 +1350,74 @@ export default function registerEggMemory(pi) {
             harness_art: harness,
           };
         } else if (args.action === 'reject') {
-          const rawFeedback = String(args.feedback || 'needs revision');
+          const rawFeedback =
+            args.feedback === undefined || args.feedback === null ? 'needs revision' : String(args.feedback);
           const norm = rawFeedback.replace(/\s+/g, ' ').trim() || 'needs revision';
+
+          // Validate & resolve target BEFORE writing any spill file!
+          const hasTargetArg = typeof args.target === 'string' && args.target.trim().length > 0;
+          const rawTarget = hasTargetArg ? args.target.trim() : '';
+          let rejectMode; // 'reject_review' | 'flag_flaw'
+          let targetTerm = null;
+
+          if (hasTargetArg) {
+            if (rawTarget.startsWith('explore:')) {
+              const topic = rawTarget.slice('explore:'.length).trim();
+              if (!topic) {
+                throw new Error('egg_verify(reject): explore target must include a topic (e.g. "explore:my_topic")');
+              }
+              rejectMode = 'flag_flaw';
+            } else {
+              const handles = readJsonFile(handlesPath(root), {});
+              const definedSpecs = readDefinedSpecs(root);
+              let resolvedStr;
+              if (
+                !rawTarget.startsWith('_') &&
+                Object.prototype.hasOwnProperty.call(handles, rawTarget) &&
+                typeof handles[rawTarget]?.implements === 'string' &&
+                handles[rawTarget].implements.trim()
+              ) {
+                resolvedStr = handles[rawTarget].implements.trim();
+              } else if (rawTarget.startsWith('leaf:')) {
+                resolvedStr = `spec:${stripSpecPrefix(rawTarget.slice('leaf:'.length), 'reject.target')}`;
+              } else if (!rawTarget.includes(':') && !rawTarget.includes('(') && definedSpecs.has(rawTarget)) {
+                resolvedStr = `spec:${rawTarget}`;
+              } else {
+                resolvedStr = rawTarget;
+              }
+              targetTerm = parseTermExpr(resolvedStr);
+              rejectMode = 'reject_review';
+            }
+          } else {
+            const meta = readArtifactMeta(root, artId);
+            if (meta.implements) {
+              targetTerm = meta.implements;
+              rejectMode = 'reject_review';
+            } else if (meta.topics.size > 0) {
+              rejectMode = 'flag_flaw';
+            } else if (!meta.found) {
+              throw new Error(
+                `egg_verify(reject): artifact "${artId}" was not found in state.jsonl and no "target" was provided.`
+              );
+            } else {
+              throw new Error(
+                `egg_verify(reject): cannot auto-infer target for "${artId}" (no implements spec and not tagged as an Explore report). Pass "target" (e.g. "spec:<name>" or "explore:<topic>").`
+              );
+            }
+          }
+
           let compactFeedback = norm;
           if (norm.length > MAX_REJECT_FEEDBACK_CHARS) {
             const safeArtId = artId.replace(/[^A-Za-z0-9_.-]/g, '_');
-            const reportRef =
-              typeof args.report_path === 'string' && args.report_path.trim()
-                ? args.report_path.trim()
-                : `.egg-memory/rejections/${safeArtId}.md`;
+            const hasCustomReport = typeof args.report_path === 'string' && args.report_path.trim().length > 0;
+            const reportRef = hasCustomReport
+              ? args.report_path.trim()
+              : `.egg-memory/rejections/${safeArtId}.md`;
             const diskPath = path.isAbsolute(reportRef) ? reportRef : path.join(root, reportRef);
-            mkdirSync(path.dirname(diskPath), { recursive: true });
-            writeFileSync(diskPath, `# Rejection: ${artId}\n\n${rawFeedback}\n`, 'utf8');
+            if (!(hasCustomReport && existsSync(diskPath))) {
+              mkdirSync(path.dirname(diskPath), { recursive: true });
+              writeFileSync(diskPath, `# Rejection: ${artId}\n\n${rawFeedback}\n`, 'utf8');
+            }
             const suffix = ` [${reportRef}]`;
             const maxSummary = MAX_REJECT_FEEDBACK_CHARS - suffix.length;
             if (maxSummary >= 10) {
@@ -1336,16 +1426,38 @@ export default function registerEggMemory(pi) {
               compactFeedback = `${norm.slice(0, 16)}…${suffix}`.slice(0, MAX_REJECT_FEEDBACK_CHARS);
             }
           }
-          ev = {
-            event: 'RejectReview',
-            art_id: artId,
-            target: parseTermExpr(reqStr(args, 'target', 'reject')),
-            feedback: compactFeedback,
-          };
+
+          if (rejectMode === 'flag_flaw') {
+            ev = {
+              event: 'FlagFlaw',
+              art_id: artId,
+              facet: '*',
+              reason: compactFeedback,
+            };
+          } else {
+            ev = {
+              event: 'RejectReview',
+              art_id: artId,
+              target: targetTerm,
+              feedback: compactFeedback,
+            };
+          }
         } else {
           throw new Error(`unknown verify action ${args.action}`);
         }
         await runEgg(root, ['append', JSON.stringify(ev)]);
+        if (args.action === 'reject' && ev.event === 'FlagFlaw') {
+          const interfaces = readJsonFile(interfacesPath(root), {});
+          if (artId in interfaces) {
+            delete interfaces[artId];
+            writeJsonFile(interfacesPath(root), interfaces);
+          }
+          const harnesses = readJsonFile(harnessesPath(root), {});
+          if (artId in harnesses && harnesses[artId]?.oracle_verified) {
+            harnesses[artId] = { ...harnesses[artId], oracle_verified: false };
+            writeJsonFile(harnessesPath(root), harnesses);
+          }
+        }
         if (args.action === 'pass_mech') {
           const meta = readArtifactMeta(root, artId);
           if (meta.hasIndependentCritic) {
@@ -1460,6 +1572,44 @@ export default function registerEggMemory(pi) {
           if (artId in harnesses) {
             delete harnesses[artId];
             writeJsonFile(harnessesPath(root), harnesses);
+          }
+          const meta = readArtifactMeta(root, artId);
+          const existingMap = readJsonFile(handlesPath(root), {});
+          const activePlan =
+            (typeof existingMap._active_plan === 'string' && existingMap._active_plan.trim()) ||
+            readActivePlan(root);
+          const restoredHandles = [];
+          const specName = meta?.implements?.SpecAtom;
+          if (typeof specName === 'string' && specName) {
+            const definedSpecs = readDefinedSpecs(root);
+            const sig = definedSpecs.get(specName);
+            restoredHandles.push([
+              `leaf:${specName}`,
+              {
+                goal: { RefineTerm: { SpecAtom: specName } },
+                implements: `spec:${specName}`,
+                spec: specName,
+                ...(activePlan ? { plan_id: activePlan } : {}),
+                ...(sig ? { dom: sig.dom, cod: sig.cod } : {}),
+              },
+            ]);
+          }
+          const topicsToRestore = new Set([...(meta?.topics || [])]);
+          if (typeof meta?.topic === 'string' && meta.topic) {
+            topicsToRestore.add(meta.topic);
+          }
+          for (const topic of topicsToRestore) {
+            restoredHandles.push([
+              `explore:${topic}`,
+              {
+                goal: { Explore: topic },
+                topic,
+                ...(activePlan ? { plan_id: activePlan } : {}),
+              },
+            ]);
+          }
+          if (restoredHandles.length > 0) {
+            registerHandles(root, restoredHandles, { overwrite: false });
           }
         } else if (args.action === 'flag_flaw' && ev.facet === '*') {
           const artId = ev.art_id;
@@ -1690,10 +1840,10 @@ export default function registerEggMemory(pi) {
           );
         }
 
-        const targetSig = definedSpecs.get(specName);
-        if (targetSig.dom !== built.effectiveDom || targetSig.cod !== built.effectiveCod) {
+        const expected = definedSpecs.get(specName);
+        if (expected.dom !== built.effectiveDom || expected.cod !== built.effectiveCod) {
           throw new Error(
-            `egg_decompose: signature mismatch for "${specName}" — existing spec is "${targetSig.dom} -> ${targetSig.cod}", but ${built.combinator} decomposition yields "${built.effectiveDom} -> ${built.effectiveCod}"`
+            `egg_decompose: signature mismatch for "${specName}" — spec "${specName}" has signature "${expected.dom} -> ${expected.cod}", but your stages produce "${built.effectiveDom} -> ${built.effectiveCod}". Start stages[0].dom with "${expected.dom}" and end stages[last].cod with "${expected.cod}".`
           );
         }
 

@@ -173,18 +173,31 @@ export function readInterfaces(root) {
 }
 
 export function readArtifactMeta(root, artId) {
-  const meta = { author: undefined, spec: undefined, topics: new Set(), hasMech: false, hasIndependentCritic: false };
+  const meta = {
+    found: false,
+    author: undefined,
+    spec: undefined,
+    implements: null,
+    topic: undefined,
+    topics: new Set(),
+    hasMech: false,
+    hasIndependentCritic: false,
+  };
   const criticActors = new Set();
   for (const ev of readEventLines(root)) {
     if (ev.event === 'RegisterArtifact' && ev.record?.id === artId) {
+      meta.found = true;
       meta.author = ev.record.author;
+      meta.implements = ev.record.implements ?? null;
       if (ev.record.implements && typeof ev.record.implements.SpecAtom === 'string') {
         meta.spec = ev.record.implements.SpecAtom;
       }
     } else if (ev.event === 'RecordExploreDone' && ev.report_art === artId && typeof ev.topic === 'string') {
       meta.topics.add(ev.topic);
+      if (!meta.topic) meta.topic = ev.topic;
     } else if (ev.event === 'TagExploreArtifact' && ev.art_id === artId && typeof ev.topic === 'string') {
       meta.topics.add(ev.topic);
+      if (!meta.topic) meta.topic = ev.topic;
     } else if (ev.event === 'RecordCheckPass' && ev.art_id === artId && ev.kind === 'Mech') {
       meta.hasMech = true;
     } else if (ev.event === 'RecordCheckPass' && ev.art_id === artId && ev.kind === 'Critic' && typeof ev.actor === 'string') {

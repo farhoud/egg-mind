@@ -552,6 +552,23 @@ impl EggSnapshot {
             frontier_body.push_str(&trunc_oneline(&body, 100));
             frontier_body.push('\n');
         }
+        if !self.lease_conflicts.is_empty() {
+            let shown: Vec<String> = self
+                .lease_conflicts
+                .iter()
+                .take(3)
+                .map(|(g, wa, wb)| format!("({wa:?} vs {wb:?} on {})", trunc_oneline(g, 60)))
+                .collect();
+            let extra = self.lease_conflicts.len().saturating_sub(3);
+            if extra > 0 {
+                frontier_body.push_str(&format!(
+                    "- conflicts : {{{}, (+{extra} more)}}\n",
+                    shown.join(", ")
+                ));
+            } else {
+                frontier_body.push_str(&format!("- conflicts : {{{}}}\n", shown.join(", ")));
+            }
+        }
         if !self.active_leases.is_empty() {
             if self.active_leases.len() > 6 {
                 let shown: Vec<String> = self
@@ -569,7 +586,27 @@ impl EggSnapshot {
                 frontier_body.push_str(&format!("- leases    : {:?}\n", self.active_leases));
             }
         }
-        if !frontier_body.is_empty() {
+        if !self.orphaned_workers.is_empty() {
+            let shown: Vec<String> = self
+                .orphaned_workers
+                .iter()
+                .take(4)
+                .map(|w| format!("{w:?}"))
+                .collect();
+            let extra = self.orphaned_workers.len().saturating_sub(4);
+            if extra > 0 {
+                frontier_body.push_str(&format!(
+                    "- orphans   : {{{}, (+{extra} more)}}\n",
+                    shown.join(", ")
+                ));
+            } else {
+                frontier_body.push_str(&format!("- orphans   : {{{}}}\n", shown.join(", ")));
+            }
+        }
+        let has_frontier_body = !frontier_body.is_empty()
+            || !self.lease_conflicts.is_empty()
+            || !self.orphaned_workers.is_empty();
+        if has_frontier_body {
             out.push_str("\n## Active Frontier\n");
             out.push_str(&frontier_body);
         }
@@ -910,8 +947,8 @@ pub struct EggMind {
     superseded_plans: BTreeSet<(String, String)>,
     retracted_artifacts: BTreeMap<String, String>,
     explore_tags: BTreeSet<(String, String)>,
-    // v6 Proven Interface Map (keyed by art_id)
-    interfaces: BTreeMap<String, InterfaceCard>,
+    // v6 Proven Interface Map (keyed by (art_id, file))
+    interfaces: BTreeMap<(String, String), InterfaceCard>,
 }
 
 impl EggMind {
@@ -1144,7 +1181,7 @@ impl EggMind {
                     ));
                 }
                 self.interfaces.insert(
-                    art_id.clone(),
+                    (art_id.clone(), file.clone()),
                     InterfaceCard {
                         art_id,
                         spec_name,
@@ -2594,9 +2631,8 @@ impl EggMind {
             .map_err(|e| format!("compute blocked_choice_details: {e}"))?;
         }
 
-        let mut proven_interfaces: BTreeMap<String, InterfaceCard> = BTreeMap::new();
-        let mut proven_interface_ranks: HashMap<String, i64> = HashMap::new();
-        for (art_id, card) in &self.interfaces {
+        let mut winning_iface_art: BTreeMap<String, (i64, String)> = BTreeMap::new();
+        for ((art_id, _file), card) in &self.interfaces {
             let status = artifact_statuses.get(art_id).copied().unwrap_or(0);
             if status >= 2
                 && !tainted_all.contains(art_id)
@@ -2604,15 +2640,52 @@ impl EggMind {
                 && !self.retracted_artifacts.contains_key(art_id)
             {
                 let rank = art_ranks.get(art_id).copied().unwrap_or(-1);
-                let replace = match proven_interface_ranks.get(&card.spec_name) {
-                    Some(&prev_rank) => rank > prev_rank,
+                let replace = match winning_iface_art.get(&card.spec_name) {
+                    Some((prev_rank, _)) => rank > *prev_rank,
                     None => true,
                 };
                 if replace {
-                    proven_interface_ranks.insert(card.spec_name.clone(), rank);
-                    proven_interfaces.insert(card.spec_name.clone(), card.clone());
+                    winning_iface_art.insert(card.spec_name.clone(), (rank, art_id.clone()));
                 }
             }
+        }
+
+        let mut proven_interfaces: BTreeMap<String, InterfaceCard> = BTreeMap::new();
+        for (spec_name, (_rank, win_art_id)) in &winning_iface_art {
+            let mut files: Vec<&str> = Vec::new();
+            let mut exports: Vec<String> = Vec::new();
+            let mut seen_exports: HashSet<&str> = HashSet::new();
+            let mut sigs: Vec<&str> = Vec::new();
+            let mut seen_sigs: HashSet<&str> = HashSet::new();
+
+            for ((art_id, _file), card) in &self.interfaces {
+                if art_id != win_art_id || &card.spec_name != spec_name {
+                    continue;
+                }
+                if !files.contains(&card.file.as_str()) {
+                    files.push(card.file.as_str());
+                }
+                for sym in &card.exports {
+                    if seen_exports.insert(sym.as_str()) {
+                        exports.push(sym.clone());
+                    }
+                }
+                let sig_trimmed = card.signature.trim();
+                if !sig_trimmed.is_empty() && seen_sigs.insert(sig_trimmed) {
+                    sigs.push(card.signature.as_str());
+                }
+            }
+
+            proven_interfaces.insert(
+                spec_name.clone(),
+                InterfaceCard {
+                    art_id: win_art_id.clone(),
+                    spec_name: spec_name.clone(),
+                    file: files.join(", "),
+                    exports,
+                    signature: sigs.join("; "),
+                },
+            );
         }
 
         Ok(EggSnapshot {
@@ -4373,5 +4446,224 @@ mod v6_tests {
             "retracted art_a2 must re-open leaf_a in leaves: {:?}",
             s4.frontier_refine_leaves
         );
+    }
+
+    #[test]
+    fn v61_render_compact_surfaces_lease_conflicts_and_orphaned_workers() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for (n, d, c) in [("leaf_a", "A", "B"), ("leaf_b", "B", "C")] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: n.into(),
+                    dom: schema(d),
+                    cod: schema(c),
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::and(
+                    UnifiedGoal::refine(spec("leaf_a")),
+                    UnifiedGoal::refine(spec("leaf_b")),
+                ),
+                support_art: "plan_art".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Two workers lease the exact same leaf spec -> lease conflict!
+        mem.apply(
+            UnifiedEvent::AssignWorker {
+                worker_id: "worker_a".into(),
+                goal: UnifiedGoal::refine(spec("leaf_a")),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AssignWorker {
+                worker_id: "worker_b".into(),
+                goal: UnifiedGoal::refine(spec("leaf_a")),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Third worker leases leaf_b, which then becomes Proven -> orphaned worker!
+        mem.apply(
+            UnifiedEvent::AssignWorker {
+                worker_id: "worker_done".into(),
+                goal: UnifiedGoal::refine(spec("leaf_b")),
+            }
+            .into(),
+        )
+        .unwrap();
+        reg_art(
+            &mut mem,
+            "art_b",
+            "worker_done",
+            Some(schema("B")),
+            Some(schema("C")),
+            Some(spec("leaf_b")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_b", "harness");
+
+        let snap = mem.tick().unwrap();
+        assert!(
+            !snap.lease_conflicts.is_empty(),
+            "expected lease_conflicts when two workers lease leaf_a"
+        );
+        assert!(
+            snap.orphaned_workers.contains("worker_done"),
+            "expected worker_done in orphaned_workers: {:?}",
+            snap.orphaned_workers
+        );
+
+        let (txt, mask) = snap.render_compact(1500);
+        assert!(txt.len() <= 1500, "rendered snapshot exceeded 1500 chars: {}", txt.len());
+        assert_eq!(
+            mask & snap.session_hazards,
+            snap.session_hazards,
+            "render_compact must remain Galois-sound"
+        );
+        assert!(
+            txt.contains("## Active Frontier"),
+            "Active Frontier header must be rendered:\n{txt}"
+        );
+        assert!(
+            txt.contains("- conflicts :") && txt.contains("\"worker_a\" vs \"worker_b\" on"),
+            "lease conflict must be surfaced under - conflicts:\n{txt}"
+        );
+        assert!(
+            txt.contains("- orphans   :") && txt.contains("\"worker_done\""),
+            "orphaned worker must be surfaced under - orphans:\n{txt}"
+        );
+
+        // Also prove leaf_a so no open frontier or active leases remain, only orphaned workers:
+        // ## Active Frontier must still appear so orphans are never dropped!
+        reg_art(
+            &mut mem,
+            "art_a",
+            "worker_a",
+            Some(schema("A")),
+            Some(schema("B")),
+            Some(spec("leaf_a")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_a", "harness");
+        let snap_done = mem.tick().unwrap();
+        assert_eq!(snap_done.root_status, RootStatus::Done);
+        assert!(snap_done.active_leases.is_empty());
+        assert!(snap_done.lease_conflicts.is_empty());
+        assert_eq!(snap_done.orphaned_workers.len(), 3);
+        let (txt_done, mask_done) = snap_done.render_compact(1500);
+        assert!(txt_done.len() <= 1500);
+        assert_eq!(mask_done & snap_done.session_hazards, snap_done.session_hazards);
+        assert!(
+            txt_done.contains("## Active Frontier") && txt_done.contains("- orphans   :"),
+            "Active Frontier must still render when only orphans are present:\n{txt_done}"
+        );
+    }
+
+    #[test]
+    fn v61_register_interface_multi_file_preserves_all_files_and_exports() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        mem.apply(
+            UnifiedEvent::DefineSpec {
+                name: "telemetry".into(),
+                dom: schema("Raw"),
+                cod: schema("Metrics"),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        reg_art(
+            &mut mem,
+            "art_tel",
+            "builder_a",
+            Some(schema("Raw")),
+            Some(schema("Metrics")),
+            Some(spec("telemetry")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_tel", "harness");
+
+        // Register 3 files for the same proven art_id in unsorted order
+        for (file, exports, sig) in [
+            (
+                "arch_a/telemetry.py",
+                vec!["TelemetryEngine", "emit"],
+                "class TelemetryEngine",
+            ),
+            (
+                "arch_a/__init__.py",
+                vec!["TelemetryEngine", "init_telemetry"],
+                "def init_telemetry() -> TelemetryEngine",
+            ),
+            (
+                "arch_a/collector.py",
+                vec!["Collector", "scrape"],
+                "def scrape() -> dict",
+            ),
+        ] {
+            mem.apply(EggEvent::RegisterInterface {
+                art_id: "art_tel".into(),
+                spec_name: "telemetry".into(),
+                file: file.into(),
+                exports: exports.into_iter().map(String::from).collect(),
+                signature: sig.into(),
+            })
+            .unwrap();
+        }
+
+        let snap = mem.tick().unwrap();
+        let card = snap
+            .proven_interfaces
+            .get("telemetry")
+            .expect("proven_interfaces must contain telemetry");
+        assert_eq!(card.art_id, "art_tel");
+        assert_eq!(
+            card.file,
+            "arch_a/__init__.py, arch_a/collector.py, arch_a/telemetry.py",
+            "all 3 files must be preserved in deterministic sorted order"
+        );
+        for sym in [
+            "TelemetryEngine",
+            "init_telemetry",
+            "Collector",
+            "scrape",
+            "emit",
+        ] {
+            assert!(
+                card.exports.iter().any(|e| e == sym),
+                "missing exported symbol '{sym}' in {:?}",
+                card.exports
+            );
+        }
+        assert_eq!(
+            card.exports.len(),
+            5,
+            "exports must be deduplicated union of all 5 symbols: {:?}",
+            card.exports
+        );
+        assert_eq!(
+            card.signature,
+            "def init_telemetry() -> TelemetryEngine; def scrape() -> dict; class TelemetryEngine"
+        );
+
+        let (txt, mask) = snap.render_compact(1500);
+        assert!(txt.len() <= 1500);
+        assert_eq!(mask & snap.session_hazards, snap.session_hazards);
+        assert!(txt.contains("## Proven Interfaces"));
     }
 }

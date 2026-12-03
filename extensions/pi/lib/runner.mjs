@@ -72,11 +72,25 @@ export async function runNextStep(root, stepBudget) {
   return await runEgg(root, ['next-step']);
 }
 
-export function formatHandlesSection(root, maxChars = Infinity) {
+export function extractFrontierLeaves(snap) {
+  const open = new Set();
+  if (typeof snap !== 'string' || !snap) return open;
+  const line = snap.split('\n').find((l) => /^- leaves\s*:/.test(l));
+  if (!line) return open;
+  for (const match of line.matchAll(/"([^"]+)"/g)) {
+    const raw = match[1].trim();
+    if (!raw) continue;
+    open.add(raw.startsWith('spec:') ? raw.slice('spec:'.length) : raw);
+  }
+  return open;
+}
+
+export function formatHandlesSection(root, maxChars = Infinity, { frontierLeaves } = {}) {
   const map = readJsonFile(handlesPath(root), {});
   const activePlan = typeof map._active_plan === 'string' && map._active_plan.trim()
     ? map._active_plan.trim()
     : undefined;
+  const openLeaves = frontierLeaves instanceof Set ? frontierLeaves : new Set();
   const entries = Object.entries(map)
     .filter(([k, v]) => {
       if (k.startsWith('_') || !v || typeof v !== 'object') return false;
@@ -84,7 +98,16 @@ export function formatHandlesSection(root, maxChars = Infinity) {
       if (activePlan && v.plan_id && v.plan_id !== activePlan) return false;
       return true;
     })
-    .map(([k, v], idx) => ({ k, v, idx, prio: handlePriority(k) }))
+    .map(([k, v], idx) => {
+      let prio = handlePriority(k);
+      if (k.startsWith('leaf:') && openLeaves.size > 0) {
+        const specName = typeof v.spec === 'string' && v.spec ? v.spec : k.slice('leaf:'.length);
+        if (openLeaves.has(specName)) {
+          prio = -1;
+        }
+      }
+      return { k, v, idx, prio };
+    })
     .sort((a, b) => a.prio - b.prio || a.idx - b.idx);
   if (entries.length === 0) return '';
   const maxShow = 12;
@@ -128,14 +151,14 @@ export function formatHandlesSection(root, maxChars = Infinity) {
 }
 
 export async function nextStepWithHandles(root, maxChars = 1500) {
-  const fullHandles = formatHandlesSection(root);
-  if (!fullHandles) {
+  const fullHandlesProbe = formatHandlesSection(root);
+  if (!fullHandlesProbe) {
     const snap = await runNextStep(root, maxChars);
     if (snap.length <= maxChars) return snap;
     return snap.slice(0, Math.max(1, maxChars - 14)) + '\n…(truncated)';
   }
   const reservedHandlesBudget = Math.min(380, Math.floor(maxChars * 0.3));
-  const minHandlesNeed = Math.min(fullHandles.length, reservedHandlesBudget);
+  const minHandlesNeed = Math.min(fullHandlesProbe.length, reservedHandlesBudget);
   const stepBudget = Math.max(400, maxChars - minHandlesNeed - 2);
   let snap = await runNextStep(root, stepBudget);
   if (snap.length > stepBudget) {
@@ -143,8 +166,8 @@ export async function nextStepWithHandles(root, maxChars = 1500) {
   }
   const remForHandles = maxChars - snap.length - 2;
   if (remForHandles <= 0) return snap.slice(0, maxChars);
-  const handlesStr =
-    fullHandles.length <= remForHandles ? fullHandles : formatHandlesSection(root, remForHandles);
+  const frontierLeaves = extractFrontierLeaves(snap);
+  const handlesStr = formatHandlesSection(root, remForHandles, { frontierLeaves });
   return handlesStr ? `${snap}\n\n${handlesStr}` : snap;
 }
 
