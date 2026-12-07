@@ -6,16 +6,17 @@ Modular Pi extension backed by the native Rust **`egg_mind`** binary (egglog 3.0
 
 ```text
 extensions/pi/
-├── index.mjs                  # Pi extension entry point (12 tools, lifecycle hooks, /egg command, DSL re-exports)
+├── index.mjs                  # Pi extension entry point (13 tools, Turn-0 context card, prompt injection, /egg command)
 ├── lib/
-│   ├── dsl.mjs                # Input validators, TermExpr/UnifiedGoal builders, composite stage validator, size advisories
-│   ├── state.mjs              # Workspace root resolution, .egg-memory/ sidecars, JSONL event readers, handle pruning
-│   └── runner.mjs             # Binary resolution, egg_mind runner, lease resolver, 1,500-char snapshot & compaction cards
+│   ├── dsl.mjs                # Input validators, TermExpr/UnifiedGoal builders, composite stage validator
+│   ├── state.mjs              # Workspace root resolution, .egg-memory/ sidecars, JSONL readers, handle pruning & resolution
+│   ├── runner.mjs             # Binary resolution, egg_mind runner, lease resolver, egg_interfaces, egg_inspect & compaction cards
+│   └── prompts.mjs            # Role-aware cache-stable invariant prompt injection (`coordinator`, `explorer`, `builder`, `critic`)
 ├── examples/
 │   ├── global-subzero.yaml    # Global ~/.agents/subzero.yaml example registering `egg-mind`
-│   └── project-subzero.yaml   # Project .agents/subzero.yaml role-separated swarm config
-├── package.json
-└── test.mjs                   # 6 self-contained end-to-end integration test suites
+│   └── project-subzero.yaml   # Project .agents/subzero.yaml role-separated swarm config (`require_agent: true` + `skills:`)
+├── package.json               # Pi package manifest exposing `./index.mjs` and `../../skills`
+└── test.mjs                   # 8 self-contained end-to-end integration test suites
 ```
 
 ## Binary Resolution
@@ -56,12 +57,12 @@ hosts:
       egg-mind: /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
 ```
 
-Then assign role-separated tools per agent in `.agents/subzero.yaml` (see [examples/project-subzero.yaml](./examples/project-subzero.yaml)):
-- **`explorer`**: read-only research (`egg_next_step`, `egg_submit`, `egg_observe`)
-- **`builder`**: isolated git worktree (`egg_next_step`, `egg_submit`, `egg_observe`, `egg_decompose`, `egg_interfaces`) — cannot self-verify
-- **`critic`**: independent reviewer/evaluator (`egg_next_step`, `egg_verify`, `egg_observe`, `egg_interfaces`)
+Then assign role-separated tools and worker skills per agent in `.agents/subzero.yaml` (see [examples/project-subzero.yaml](./examples/project-subzero.yaml), with `require_agent: true`):
+- **`explorer`** (`egg-mind-explorer` skill): read-only research (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`)
+- **`builder`** (`egg-mind-builder` skill): isolated git worktree (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`, optional `egg_decompose`) — cannot self-verify
+- **`critic`** (`egg-mind-critic` skill): independent reviewer/evaluator (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_verify`, `egg_observe`)
 
-## Tools (12)
+## Tools (13)
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -76,11 +77,13 @@ Then assign role-separated tools per agent in `.agents/subzero.yaml` (see [examp
 | `egg_lease` | Assign or release e-class worker leases using compact handles (`leaf:*`, `explore:*`, `contender:*`, `want_dep:*`) |
 | `egg_close` | Transition `explore_done`, `close_choice`, `close_htn`, `cap_branch`, `uncap_branch` |
 | `egg_next_step` | Saturate e-graph and render a non-starving `<= 1500`-char canonical snapshot with prioritized lease handles |
-| `egg_interfaces` | Query compact (`<= 1500`-char) Proven Interface Map cards registered via `egg_submit({ exports })` |
+| `egg_interfaces` | Query budgeted (`<= 4500`-char, per-entry capped) Proven Interface Map cards matching `spec_name`, `implements`, or `art_id` prefix |
+| `egg_inspect` | Read-only inspection of rejection notes (`.egg-memory/rejections/*.md`), SLA/`eval_perf` ledgers, active flaws, evidence, and artifact registry |
 
 ## Lifecycle Hooks & Environment Variables
 
-- **`session_compact` + `before_agent_start`**: Injects a zero-token `<= 1500`-char post-compaction state card (git branch/SHA, live snapshot, proven interfaces, tool hints, coordinator guardrail). Set `EGG_DISABLE_COMPACT_CARD=1` to disable.
+- **`session_compact` + `context` + `before_agent_start` (Turn-0 State Card)**: Injects a zero-token `<= 1500`-char post-compaction state card immediately before Turn 0 (via `pi.sendMessage` when idle, or via Pi's `context` hook mid-loop with `before_agent_start` fallback and zero duplicates). Set `EGG_DISABLE_COMPACT_CARD=1` to disable.
+- **`before_agent_start` (Role-Aware Invariant Injection)**: Strictly silent in workspaces without `.egg-memory/` (zero tokens added). When `.egg-memory/state.jsonl` exists or inside a `subzero` worker, appends a cache-stable ~120–160 token role-specific invariant block (`coordinator`, `explorer`, `builder`, `critic`). Set `EGG_DISABLE_PROMPT_INJECT=1` to disable.
 - **`subzero:turn-settled`**: Logs worker settle audits to `.egg-memory/settles.jsonl`, auto-releases worker leases, and auto-caps branches after repeated non-transient failures.
 
 ## Verification
@@ -91,8 +94,9 @@ node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/dsl.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/state.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/runner.mjs
+node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/prompts.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/test.mjs
 
-# Run all 6 self-contained test suites
+# Run all 8 self-contained test suites
 npm --prefix /Users/farhoud/Workspace/egg-mind/extensions/pi test
 ```

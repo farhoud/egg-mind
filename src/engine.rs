@@ -249,6 +249,39 @@ fn trunc_oneline(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn format_sla_bound(lo: f64, hi: f64) -> String {
+    if lo <= -1e8 && hi >= 1e8 {
+        "any".to_string()
+    } else if lo <= -1e8 {
+        format!("<= {hi}")
+    } else if hi >= 1e8 {
+        format!(">= {lo}")
+    } else {
+        format!("[{lo}..{hi}]")
+    }
+}
+
+fn compact_interface_files(file_list: &str) -> String {
+    let parts: Vec<&str> = file_list
+        .split(", ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return file_list.to_string();
+    }
+    parts
+        .into_iter()
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or(p)
+        })
+        .collect::<Vec<&str>>()
+        .join(", ")
+}
+
 impl EggSnapshot {
     /// Render a compact, Galois-sound snapshot with fixed per-section budgets so no single
     /// noisy section (such as `revise`) can starve `leaves`, `integrate`, `verify`, `leases`,
@@ -352,7 +385,17 @@ impl EggSnapshot {
             for c in self.blocked_choices.iter().take(3) {
                 let details = match self.blocked_choice_details.get(c) {
                     Some(items) if !items.is_empty() => {
-                        let shown: Vec<&str> = items.iter().take(3).map(String::as_str).collect();
+                        let shown: Vec<String> = items
+                            .iter()
+                            .take(3)
+                            .map(|item| {
+                                if let Some((aid, rest)) = item.split_once(": ") {
+                                    format!("`contender:{c}:{aid}`: {rest}")
+                                } else {
+                                    item.clone()
+                                }
+                            })
+                            .collect();
                         let extra = items.len().saturating_sub(3);
                         if extra > 0 {
                             format!("{}; (+{extra} more)", shown.join("; "))
@@ -535,18 +578,19 @@ impl EggSnapshot {
             frontier_body.push_str(&body);
             frontier_body.push('\n');
         }
-        if !self.merge_ready.is_empty() {
-            let shown: Vec<String> = self
-                .merge_ready
-                .iter()
-                .take(4)
-                .map(|(a, b)| format!("({a:?}, {b:?})"))
-                .collect();
-            let extra = self.merge_ready.len().saturating_sub(4);
-            let body = if extra > 0 {
-                format!("{{{}, (+{extra} more)}}", shown.join(", "))
-            } else {
+        if !self.merge_ready.is_empty()
+            && (self.root_status != RootStatus::Done || !self.merge_blocked.is_empty())
+        {
+            let n = self.merge_ready.len();
+            let body = if n <= 2 {
+                let shown: Vec<String> = self
+                    .merge_ready
+                    .iter()
+                    .map(|(a, b)| format!("({a:?}, {b:?})"))
+                    .collect();
                 format!("{{{}}}", shown.join(", "))
+            } else {
+                format!("{n} clean pairs")
             };
             frontier_body.push_str("- merge_ok  : ");
             frontier_body.push_str(&trunc_oneline(&body, 100));
@@ -618,8 +662,9 @@ impl EggSnapshot {
         {
             out.push_str("\n## SLAs\n");
             for (m, t_lo, t_hi, a, l, h) in self.perf_slas_failed.iter().take(3) {
+                let need = format_sla_bound(*t_lo, *t_hi);
                 let line = trunc_oneline(
-                    &format!("FAIL `{m}`=[{l:.2}..{h:.2}] (need [{t_lo}..{t_hi}]) by `{a}`"),
+                    &format!("FAIL `{m}`=[{l:.2}..{h:.2}] (need {need}) by `{a}`"),
                     110,
                 );
                 out.push_str(&format!("- {line}\n"));
@@ -634,7 +679,7 @@ impl EggSnapshot {
                 let items: Vec<String> = self
                     .unmet_slas
                     .iter()
-                    .map(|(m, lo, hi)| format!("`{m}`:[{lo}..{hi}]"))
+                    .map(|(m, lo, hi)| format!("`{m}` {}", format_sla_bound(*lo, *hi)))
                     .collect();
                 let line = trunc_oneline(&format!("Unmet: {}", items.join(", ")), 110);
                 out.push_str(&format!("- {line}\n"));
@@ -643,7 +688,7 @@ impl EggSnapshot {
                 let items: Vec<String> = self
                     .perf_slas_achieved
                     .iter()
-                    .map(|(m, lo, hi, a)| format!("`{m}`[{lo}..{hi}] by `{a}`"))
+                    .map(|(m, lo, hi, a)| format!("`{m}` {} by `{a}`", format_sla_bound(*lo, *hi)))
                     .collect();
                 let line = trunc_oneline(&format!("Met: {}", items.join(", ")), 110);
                 out.push_str(&format!("- {line}\n"));
@@ -663,13 +708,17 @@ impl EggSnapshot {
                 } else {
                     format!(" [{}]", card.exports.join(", "))
                 };
+                let files_display = compact_interface_files(&card.file);
                 let sig = if card.signature.is_empty() {
                     String::new()
                 } else {
                     format!(" :: {}", card.signature)
                 };
                 let line = trunc_oneline(
-                    &format!("`{spec_name}` ({}): `{}`{exports}{sig}", card.art_id, card.file),
+                    &format!(
+                        "`{spec_name}` ({}){exports}: `{files_display}`{sig}",
+                        card.art_id
+                    ),
                     iface_line_cap,
                 );
                 out.push_str(&format!("- {line}\n"));
@@ -1243,14 +1292,36 @@ impl EggMind {
         mem.ok_or_else(|| "empty event log".into())
     }
 
+    fn is_readonly_lock_error(e: &std::io::Error) -> bool {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        )
+    }
+
     pub fn load_jsonl(path: &Path) -> Result<Self, String> {
-        let lock_file = Self::open_lock(path)?;
-        lock_file
-            .lock_shared()
-            .map_err(|e| format!("lock_shared {}: {e}", path.display()))?;
-        let res = Self::load_jsonl_unlocked(path);
-        let _ = lock_file.unlock();
-        res
+        let lp = Self::lock_path(path);
+        match OpenOptions::new().create(true).read(true).write(true).open(&lp) {
+            Ok(lock_file) => {
+                lock_file
+                    .lock_shared()
+                    .map_err(|e| format!("lock_shared {}: {e}", path.display()))?;
+                let res = Self::load_jsonl_unlocked(path);
+                let _ = lock_file.unlock();
+                res
+            }
+            Err(e) if Self::is_readonly_lock_error(&e) => {
+                if let Ok(ro_lock) = File::open(&lp) {
+                    if ro_lock.lock_shared().is_ok() {
+                        let res = Self::load_jsonl_unlocked(path);
+                        let _ = ro_lock.unlock();
+                        return res;
+                    }
+                }
+                Self::load_jsonl_unlocked(path)
+            }
+            Err(e) => Err(format!("open lock {}: {e}", lp.display())),
+        }
     }
 
     /// Atomic single-event append: delegates to [`Self::append_batch_jsonl`].
@@ -1330,6 +1401,12 @@ impl EggMind {
                 .entry(art_id.clone())
                 .or_default()
                 .insert(f.clone());
+        }
+        for (art_id, m, _, _, _, _) in &self.base.eval_perfs {
+            art_facets
+                .entry(art_id.clone())
+                .or_default()
+                .insert(m.clone());
         }
 
         let mut all_htn_ids: BTreeSet<String> = BTreeSet::new();
@@ -1609,15 +1686,16 @@ impl EggMind {
         })
         .map_err(|e| format!("insert error: {e}"))?;
 
-        // --- Phase 1: Taint + Pre-Spawn Protocol + Patch/Sheaf Obstructions ---
+        // --- Phase 1: Pre-Spawn Protocol + Base Taint/Staleness ---
         eg.parse_and_run_program(
             None,
-            "(run-schedule (saturate proto) (saturate patch_sheaf) (saturate taint))",
+            "(run-schedule (saturate proto) (saturate taint))",
         )
         .map_err(|e| format!("phase1 error: {e}"))?;
 
         // Stratified complements for Plane 4 (`slot-unbound`, `proto-missing-mech-cand`),
-        // Plane 5 (`patch-merge-clean`, `sheaf-glued`), and Plane 1 (`valid-artifact`/`valid-facet`/`not-stale`)
+        // and initial Plane 1 (`valid-artifact`/`valid-facet`/`not-stale`) so `patch_sheaf`
+        // filters out already-retracted/tainted/stale artifacts from `merge-pair`.
         let mut bound_slots: HashSet<String> = HashSet::new();
         eg.constructor_enodes("slot-bound", |e| {
             bound_slots.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
@@ -1635,24 +1713,6 @@ impl EggMind {
             has_mech_protos.insert(eg.value_to_base::<egglog::sort::S>(e.children[0]).0);
         })
         .map_err(|e| format!("read proto-has-mech: {e}"))?;
-
-        let mut all_merge_pairs: Vec<(Value, Value)> = Vec::new();
-        eg.constructor_enodes("merge-pair", |e| {
-            all_merge_pairs.push((e.children[0], e.children[1]));
-        })
-        .map_err(|e| format!("read merge-pair: {e}"))?;
-
-        let mut conflicted_pairs: HashSet<(Value, Value)> = HashSet::new();
-        eg.constructor_enodes("patch-pair-conflicted", |e| {
-            conflicted_pairs.insert((e.children[0], e.children[1]));
-        })
-        .map_err(|e| format!("read patch-pair-conflicted: {e}"))?;
-
-        let mut obstructed_pairs: HashSet<(Value, Value)> = HashSet::new();
-        eg.constructor_enodes("sheaf-pair-obstructed", |e| {
-            obstructed_pairs.insert((e.children[0], e.children[1]));
-        })
-        .map_err(|e| format!("read sheaf-pair-obstructed: {e}"))?;
 
         let mut tainted_all: BTreeSet<String> = BTreeSet::new();
         eg.constructor_enodes("tainted-all", |e| {
@@ -1690,14 +1750,6 @@ impl EggMind {
                     assert_rel(&mut fs, "proto-missing-mech-cand", pid.as_str())?;
                 }
             }
-            for &(v1, v2) in &all_merge_pairs {
-                if !conflicted_pairs.contains(&(v1, v2)) {
-                    assert_rel(&mut fs, "patch-merge-clean", (v1, v2))?;
-                }
-                if !obstructed_pairs.contains(&(v1, v2)) {
-                    assert_rel(&mut fs, "sheaf-glued", (v1, v2))?;
-                }
-            }
             for (art_id, av) in &art_id_to_val {
                 if !tainted_all.contains(art_id) {
                     assert_rel(&mut fs, "valid-artifact", *av)?;
@@ -1717,7 +1769,62 @@ impl EggMind {
             }
             Ok(())
         })
-        .map_err(|e| format!("phase2 error: {e}"))?;
+        .map_err(|e| format!("phase2a error: {e}"))?;
+
+        // --- Phase 2b: Patch/Sheaf Obstructions (over valid non-stale artifacts) + Taint Cleanup ---
+        eg.parse_and_run_program(
+            None,
+            "(run-schedule (saturate patch_sheaf) (saturate taint) (saturate taint_cleanup))",
+        )
+        .map_err(|e| format!("phase2b error: {e}"))?;
+
+        let mut all_merge_pairs: Vec<(Value, Value)> = Vec::new();
+        eg.constructor_enodes("merge-pair", |e| {
+            all_merge_pairs.push((e.children[0], e.children[1]));
+        })
+        .map_err(|e| format!("read merge-pair: {e}"))?;
+
+        let mut conflicted_pairs: HashSet<(Value, Value)> = HashSet::new();
+        eg.constructor_enodes("patch-pair-conflicted", |e| {
+            conflicted_pairs.insert((e.children[0], e.children[1]));
+        })
+        .map_err(|e| format!("read patch-pair-conflicted: {e}"))?;
+
+        let mut obstructed_pairs: HashSet<(Value, Value)> = HashSet::new();
+        eg.constructor_enodes("sheaf-pair-obstructed", |e| {
+            obstructed_pairs.insert((e.children[0], e.children[1]));
+        })
+        .map_err(|e| format!("read sheaf-pair-obstructed: {e}"))?;
+
+        tainted_all.clear();
+        eg.constructor_enodes("tainted-all", |e| {
+            if let Some(id) = val_to_art_id.get(&e.children[0]) {
+                tainted_all.insert(id.clone());
+            }
+        })
+        .map_err(|e| format!("re-read tainted-all: {e}"))?;
+
+        tainted_facets.clear();
+        eg.constructor_enodes("tainted-facet", |e| {
+            let f = eg.value_to_base::<egglog::sort::S>(e.children[1]).0;
+            if let Some(id) = val_to_art_id.get(&e.children[0]) {
+                tainted_facets.insert((id.clone(), f));
+            }
+        })
+        .map_err(|e| format!("re-read tainted-facet: {e}"))?;
+
+        eg.update(|mut fs| {
+            for &(v1, v2) in &all_merge_pairs {
+                if !conflicted_pairs.contains(&(v1, v2)) {
+                    assert_rel(&mut fs, "patch-merge-clean", (v1, v2))?;
+                }
+                if !obstructed_pairs.contains(&(v1, v2)) {
+                    assert_rel(&mut fs, "sheaf-glued", (v1, v2))?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("phase2c error: {e}"))?;
 
         // --- Phase 3: Trust + Refinement E-Graph + Semiring, Liquid Types & Divide-and-Conquer ---
         eg.parse_and_run_program(
@@ -1765,7 +1872,9 @@ impl EggMind {
         })
         .map_err(|e| format!("phase3b error: {e}"))?;
 
-        // --- Phase 4 & 5: Multi-Level HTN + OpenBestOf Fixed-Point Loop ---
+        // --- Phase 4 & 5: Branch Capping, then Multi-Level HTN + OpenBestOf Fixed-Point Loop ---
+        eg.parse_and_run_program(None, "(run-schedule (saturate cap_branches))")
+            .map_err(|e| format!("cap_branches error: {e}"))?;
         let mut last_pass: i64 = 0;
         for pass in 0_i64..8_i64 {
             last_pass = pass;
@@ -1806,6 +1915,9 @@ impl EggMind {
             dead_val = Some(e.eclass);
         })
         .map_err(|e| format!("read Dead: {e}"))?;
+        if done_val.is_some() && done_val == dead_val {
+            return Err("internal e-graph invariant violated: $DONE == $DEAD".into());
+        }
 
         let active_leased_goals: HashSet<Value> = leased_goals
             .iter()
@@ -4665,5 +4777,781 @@ mod v6_tests {
         assert!(txt.len() <= 1500);
         assert_eq!(mask & snap.session_hazards, snap.session_hazards);
         assert!(txt.contains("## Proven Interfaces"));
+    }
+}
+
+#[cfg(test)]
+mod v62_tests {
+    use super::*;
+    use crate::base::UnifiedArtifact;
+
+    fn spec(name: &str) -> TermExpr {
+        TermExpr::SpecAtom(name.to_string())
+    }
+
+    fn schema(name: &str) -> TyExpr {
+        TyExpr::Schema(name.to_string())
+    }
+
+    fn reg_art(
+        mem: &mut EggMind,
+        id: &str,
+        author: &str,
+        dom: Option<TyExpr>,
+        cod: Option<TyExpr>,
+        implements: Option<TermExpr>,
+        uses: Vec<(&str, &str)>,
+    ) {
+        mem.apply(
+            UnifiedEvent::RegisterArtifact {
+                record: UnifiedArtifact {
+                    id: id.to_string(),
+                    author: author.to_string(),
+                    content_sha: format!("sha-{id}"),
+                    dom,
+                    cod,
+                    implements,
+                    uses: uses
+                        .into_iter()
+                        .map(|(p, f)| (p.to_string(), f.to_string()))
+                        .collect(),
+                    perf_metrics: vec![],
+                },
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn prove_art(mem: &mut EggMind, id: &str, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Mech,
+                actor: "ci".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Critic,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn record_perf(mem: &mut EggMind, art_id: &str, metric: &str, lo: f64, hi: f64, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordEvalPerf {
+                art_id: art_id.to_string(),
+                metric: metric.to_string(),
+                lo,
+                hi,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v62_cap_branch_on_proven_refine_and_require_never_collapses_done_dead() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for (n, d, c) in [
+            ("cand_a", TyExpr::Unit, schema("Router")),
+            ("cand_b", TyExpr::Unit, schema("Router")),
+            ("final_app", TyExpr::Unit, schema("App")),
+        ] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: n.into(),
+                    dom: d,
+                    cod: c,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        let pred = Pred::Ge("speedup".into(), 1.25);
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::then(
+                    UnifiedGoal::open_best_of(Dir::Max, "speedup", "best_router", "arch"),
+                    UnifiedGoal::want_dep(spec("final_app"), "best_router"),
+                ),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "a".into(),
+                subgoal: UnifiedGoal::require(spec("cand_a"), "tag_a", pred.clone()),
+                target_tag: "tag_a".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "b".into(),
+                subgoal: UnifiedGoal::require(spec("cand_b"), "tag_b", pred.clone()),
+                target_tag: "tag_b".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Prove both contenders with perf metrics and close choice
+        reg_art(
+            &mut mem,
+            "art_a",
+            "builder_a",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_a")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_a", "harness");
+        record_perf(&mut mem, "art_a", "speedup", 1.5, 1.5, "harness");
+
+        reg_art(
+            &mut mem,
+            "art_b",
+            "builder_b",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_b")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_b", "harness");
+        record_perf(&mut mem, "art_b", "speedup", 2.0, 2.0, "harness");
+
+        mem.apply(
+            UnifiedEvent::CloseChoice {
+                choice: "arch".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let s0 = mem.tick().unwrap();
+        assert_eq!(s0.root_status, RootStatus::Active);
+        assert_eq!(
+            s0.selected_winners.get("best_router").map(String::as_str),
+            Some("art_b")
+        );
+
+        // 1) CapBranch on already-proven RefineTerm(cand_b) — exact q-fleet [271] collapse trigger!
+        //    Must NOT equate $DONE == $DEAD, must NOT flip root_status to Done, must NOT wipe selected_winners!
+        mem.apply(
+            UnifiedEvent::CapBranch {
+                goal: UnifiedGoal::refine(spec("cand_b")),
+            }
+            .into(),
+        )
+        .unwrap();
+        let s1 = mem.tick().expect("tick must preserve $DONE != $DEAD");
+        assert_eq!(
+            s1.root_status,
+            RootStatus::Active,
+            "capping proven RefineTerm must NOT falsely flip root_status to Done"
+        );
+        assert!(!s1.frontier.escalated, "frontier must NOT falsely escalate");
+        assert_eq!(
+            s1.selected_winners.get("best_router").map(String::as_str),
+            Some("art_b"),
+            "capping unrelated RefineTerm must NOT wipe selected_winners"
+        );
+
+        // 2) Now CapBranch on the actual RequireTerm contender `b` -> cleanly disqualifies `b`, `a` wins!
+        mem.apply(
+            UnifiedEvent::CapBranch {
+                goal: UnifiedGoal::require(spec("cand_b"), "tag_b", pred),
+            }
+            .into(),
+        )
+        .unwrap();
+        let s2 = mem.tick().expect("tick must preserve $DONE != $DEAD on capped RequireTerm");
+        assert_eq!(s2.root_status, RootStatus::Active);
+        assert!(!s2.frontier.escalated);
+        assert_eq!(
+            s2.selected_winners.get("best_router").map(String::as_str),
+            Some("art_a"),
+            "disqualifying b must select art_a as best_router"
+        );
+
+        // 3) Also cap an already-satisfied Explore and composite GOr -> still no $DONE == $DEAD!
+        reg_art(&mut mem, "eda_doc", "researcher", None, None, None, vec![]);
+        mem.apply(
+            UnifiedEvent::RecordExploreDone {
+                topic: "eda".into(),
+                report_art: "eda_doc".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: "eda_doc".into(),
+                kind: CheckKind::Critic,
+                actor: "critic-ind".into(),
+                harness_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::CapBranch {
+                goal: UnifiedGoal::explore("eda"),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::CapBranch {
+                goal: UnifiedGoal::or(UnifiedGoal::refine(spec("cand_a")), UnifiedGoal::Done),
+            }
+            .into(),
+        )
+        .unwrap();
+        let s3 = mem.tick().expect("tick must preserve $DONE != $DEAD on Explore/GOr caps");
+        assert_eq!(s3.root_status, RootStatus::Active);
+        assert_eq!(
+            s3.selected_winners.get("best_router").map(String::as_str),
+            Some("art_a")
+        );
+    }
+
+    #[test]
+    fn v62_metric_facet_flag_flaw_invalidates_eval_perf_and_stale_excluded_from_sla_met() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for n in ["cand_a", "cand_b"] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: n.into(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "timeout_rate_pct".into(),
+                min_lo: -1_000_000_000.0,
+                max_hi: 0.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "routing_speedup".into(),
+                min_lo: 1.25,
+                max_hi: 1_000_000_000.0,
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let pred = Pred::And(
+            Box::new(Pred::Lt("timeout_rate_pct".into(), 0.0001)),
+            Box::new(Pred::Ge("routing_speedup".into(), 1.25)),
+        );
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::open_best_of(Dir::Max, "routing_speedup", "best", "arch"),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "a".into(),
+                subgoal: UnifiedGoal::require(spec("cand_a"), "tag_a", pred.clone()),
+                target_tag: "tag_a".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "b".into(),
+                subgoal: UnifiedGoal::require(spec("cand_b"), "tag_b", pred.clone()),
+                target_tag: "tag_b".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Register a separate stale Proven artifact (like mock_fleet_harness_r1 -> r2)
+        // to verify stale artifacts are excluded from `perf_slas_achieved`.
+        reg_art(&mut mem, "helper_old", "builder_h", None, None, None, vec![]);
+        prove_art(&mut mem, "helper_old", "harness");
+        record_perf(&mut mem, "helper_old", "timeout_rate_pct", 0.0, 0.0, "harness");
+        record_perf(&mut mem, "helper_old", "routing_speedup", 1.3, 1.3, "harness");
+
+        reg_art(
+            &mut mem,
+            "helper_new",
+            "builder_h",
+            None,
+            None,
+            None,
+            vec![("helper_old", "*")],
+        );
+        mem.apply(
+            UnifiedEvent::SupersedeArtifact {
+                old_art: "helper_old".into(),
+                new_art: "helper_new".into(),
+                breaking: false,
+            }
+            .into(),
+        )
+        .unwrap();
+
+        reg_art(
+            &mut mem,
+            "art_a",
+            "builder_a",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_a")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_a", "harness");
+        record_perf(&mut mem, "art_a", "timeout_rate_pct", 0.0, 0.0, "harness");
+        record_perf(&mut mem, "art_a", "routing_speedup", 2.5, 2.5, "harness");
+
+        reg_art(
+            &mut mem,
+            "art_b",
+            "builder_b",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_b")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_b", "harness");
+        record_perf(&mut mem, "art_b", "timeout_rate_pct", 0.0, 0.0, "harness");
+        record_perf(&mut mem, "art_b", "routing_speedup", 1.6, 1.6, "harness");
+
+        mem.apply(
+            UnifiedEvent::CloseChoice {
+                choice: "arch".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let s0 = mem.tick().unwrap();
+        assert_eq!(s0.root_status, RootStatus::Done);
+        assert_eq!(s0.selected_winners.get("best").map(String::as_str), Some("art_a"));
+        // Stale helper_old must NOT pollute perf_slas_achieved
+        assert!(
+            !s0.perf_slas_achieved.iter().any(|(_, _, _, a)| a == "helper_old"),
+            "stale artifact helper_old must be excluded from perf_slas_achieved: {:?}",
+            s0.perf_slas_achieved
+        );
+        assert!(s0
+            .perf_slas_achieved
+            .iter()
+            .any(|(m, _, _, a)| m == "timeout_rate_pct" && a == "art_a"));
+
+        // FlagFlaw on facet="timeout_rate_pct" for art_a -> invalidates timeout_rate_pct ONLY!
+        mem.apply(
+            UnifiedEvent::FlagFlaw {
+                art_id: "art_a".into(),
+                facet: "timeout_rate_pct".into(),
+                reason: "timeout timer not enforced in harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let s1 = mem.tick().unwrap();
+        assert_eq!(
+            s1.root_status,
+            RootStatus::Active,
+            "flagging timeout_rate_pct must reopen cand_a RequireTerm and block closed choice"
+        );
+        assert!(s1.blocked_choices.contains("arch"));
+        assert!(s1.selected_winners.is_empty());
+        assert!(
+            !s1.perf_slas_achieved
+                .iter()
+                .any(|(m, _, _, a)| m == "timeout_rate_pct" && a == "art_a"),
+            "flagged metric timeout_rate_pct must be removed from perf_slas_achieved: {:?}",
+            s1.perf_slas_achieved
+        );
+        assert!(
+            s1.perf_slas_achieved
+                .iter()
+                .any(|(m, _, _, a)| m == "routing_speedup" && a == "art_a"),
+            "untainted metric routing_speedup must remain intact in perf_slas_achieved: {:?}",
+            s1.perf_slas_achieved
+        );
+        assert!(
+            s1.perf_slas_achieved
+                .iter()
+                .any(|(m, _, _, a)| m == "timeout_rate_pct" && a == "art_b"),
+            "other artifact art_b must stay unaffected: {:?}",
+            s1.perf_slas_achieved
+        );
+    }
+
+    #[test]
+    fn v62_merge_pair_filters_retracted_and_stale_artifacts() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "wt1", "b1", None, None, None, vec![]);
+        reg_art(&mut mem, "wt2", "b2", None, None, None, vec![]);
+        reg_art(
+            &mut mem,
+            "integ_v1",
+            "m1",
+            None,
+            None,
+            None,
+            vec![("wt1", "*"), ("wt2", "*")],
+        );
+
+        let s0 = mem.tick().unwrap();
+        assert!(
+            s0.merge_ready.contains(&("wt1".into(), "wt2".into())),
+            "valid fresh pair must appear in merge_ready: {:?}",
+            s0.merge_ready
+        );
+
+        // Supersede wt2 -> wt3 and integ_v1 -> integ_v2 (non-breaking -> wt2 & integ_v1 become stale)
+        reg_art(&mut mem, "wt3", "b2", None, None, None, vec![("wt2", "*")]);
+        mem.apply(
+            UnifiedEvent::SupersedeArtifact {
+                old_art: "wt2".into(),
+                new_art: "wt3".into(),
+                breaking: false,
+            }
+            .into(),
+        )
+        .unwrap();
+        reg_art(
+            &mut mem,
+            "integ_v2",
+            "m1",
+            None,
+            None,
+            None,
+            vec![("wt1", "*"), ("wt3", "*"), ("integ_v1", "*")],
+        );
+        mem.apply(
+            UnifiedEvent::SupersedeArtifact {
+                old_art: "integ_v1".into(),
+                new_art: "integ_v2".into(),
+                breaking: false,
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let s1 = mem.tick().unwrap();
+        assert!(
+            !s1.merge_ready.contains(&("wt1".into(), "wt2".into())),
+            "stale pair (wt1, wt2) must be filtered out of merge_ready: {:?}",
+            s1.merge_ready
+        );
+        assert!(
+            s1.merge_ready.contains(&("wt1".into(), "wt3".into())),
+            "fresh pair (wt1, wt3) must appear in merge_ready: {:?}",
+            s1.merge_ready
+        );
+
+        // Retract integ_v2 -> no valid integrating artifact left -> merge_ready empty
+        mem.apply(EggEvent::RetractArtifact {
+            art_id: "integ_v2".into(),
+            reason: "retracted".into(),
+        })
+        .unwrap();
+        let s2 = mem.tick().unwrap();
+        assert!(
+            s2.merge_ready.is_empty(),
+            "retracted integrator must not produce merge_ready pairs: {:?}",
+            s2.merge_ready
+        );
+    }
+
+    #[test]
+    fn v62_render_compact_readability_slas_merge_ok_interfaces_and_blocked_choice() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for n in ["cand_a", "cand_b"] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: n.into(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "tests_passed".into(),
+                min_lo: 10.0,
+                max_hi: 1_000_000_000.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "timeout_rate_pct".into(),
+                min_lo: -1_000_000_000.0,
+                max_hi: 0.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "p95_overhead_ms".into(),
+                min_lo: -1_000_000_000.0,
+                max_hi: 25.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "routing_speedup".into(),
+                min_lo: 1.25,
+                max_hi: 1_000_000_000.0,
+            }
+            .into(),
+        )
+        .unwrap();
+
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::open_best_of(Dir::Max, "routing_speedup", "best", "arch"),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "alpha".into(),
+                subgoal: UnifiedGoal::require(
+                    spec("cand_a"),
+                    "tag_a",
+                    Pred::Ge("routing_speedup".into(), 1.25),
+                ),
+                target_tag: "tag_a".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "arch".into(),
+                approach_id: "beta".into(),
+                subgoal: UnifiedGoal::require(
+                    spec("cand_b"),
+                    "tag_b",
+                    Pred::Ge("routing_speedup".into(), 1.25),
+                ),
+                target_tag: "tag_b".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::CloseChoice {
+                choice: "arch".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Create 3 clean merge pairs (>2) via 3 leaf deps used by art_a
+        for dep in ["d1", "d2", "d3"] {
+            reg_art(&mut mem, dep, "b", None, None, None, vec![]);
+        }
+        reg_art(
+            &mut mem,
+            "art_a",
+            "builder_a",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_a")),
+            vec![("d1", "*"), ("d2", "*"), ("d3", "*")],
+        );
+        prove_art(&mut mem, "art_a", "harness");
+        record_perf(&mut mem, "art_a", "tests_passed", 15.0, 15.0, "harness");
+        record_perf(&mut mem, "art_a", "routing_speedup", 1.8, 1.8, "harness");
+        record_perf(&mut mem, "art_a", "p95_overhead_ms", 40.0, 40.0, "harness");
+
+        // Register multi-file interface with long paths
+        for (f, exps) in [
+            ("very/long/nested/directory/path/router_core.py", vec!["RouterCore", "dispatch"]),
+            ("very/long/nested/directory/path/router_cli.py", vec!["main"]),
+            ("very/long/nested/directory/path/router_metrics.py", vec!["collect_metrics"]),
+        ] {
+            mem.apply(EggEvent::RegisterInterface {
+                art_id: "art_a".into(),
+                spec_name: "cand_a".into(),
+                file: f.into(),
+                exports: exps.into_iter().map(String::from).collect(),
+                signature: "def dispatch(req) -> resp".into(),
+            })
+            .unwrap();
+        }
+
+        let s_open = mem.tick().unwrap();
+        assert_eq!(s_open.root_status, RootStatus::Active);
+        let (txt, mask) = s_open.render_compact(1500);
+        assert_eq!(mask & s_open.session_hazards, s_open.session_hazards);
+        assert!(txt.len() <= 1500);
+
+        // One-sided SLAs: no raw 1000000000
+        assert!(!txt.contains("1000000000"), "raw 1e9 sentinel leaked:\n{txt}");
+        assert!(txt.contains("(need <= 25)"), "expected one-sided FAIL bound:\n{txt}");
+        assert!(txt.contains("`timeout_rate_pct` <= 0"), "expected one-sided Unmet bound:\n{txt}");
+        assert!(txt.contains("`tests_passed` >= 10 by `art_a`"), "expected one-sided Met bound:\n{txt}");
+
+        // Collapsed merge_ok when open and > 2 pairs
+        assert!(
+            txt.contains("- merge_ok  : 3 clean pairs"),
+            "expected collapsed merge_ok:\n{txt}"
+        );
+
+        // Actionable blocked choice contender handle
+        assert!(
+            txt.contains("`contender:arch:beta`"),
+            "expected contender handle in Blocked Closed Choices:\n{txt}"
+        );
+
+        // Proven Interfaces: [exports] BEFORE filenames and basenames for multi-file
+        let iface_line = txt
+            .lines()
+            .find(|l| l.starts_with("- `cand_a` (art_a)"))
+            .unwrap_or_else(|| panic!("expected cand_a interface line in:\n{txt}"));
+        let bracket_pos = iface_line.find('[').expect("exports '[' must appear before clipping");
+        let file_pos = iface_line
+            .find("router_cli.py")
+            .expect("multi-file paths should shorten to basenames");
+        assert!(
+            bracket_pos < file_pos,
+            "exports must appear before filenames: {iface_line}"
+        );
+        assert!(!iface_line.contains("very/long/nested"), "multi-file paths must use basenames: {iface_line}");
+
+        // Now cap beta so root becomes Done -> merge_ok must be omitted!
+        mem.apply(
+            UnifiedEvent::CapBranch {
+                goal: UnifiedGoal::require(
+                    spec("cand_b"),
+                    "tag_b",
+                    Pred::Ge("routing_speedup".into(), 1.25),
+                ),
+            }
+            .into(),
+        )
+        .unwrap();
+        let s_done = mem.tick().unwrap();
+        assert_eq!(s_done.root_status, RootStatus::Done);
+        assert!(!s_done.merge_ready.is_empty());
+        let (txt_done, mask_done) = s_done.render_compact(1500);
+        assert_eq!(mask_done & s_done.session_hazards, s_done.session_hazards);
+        assert!(
+            !txt_done.contains("merge_ok"),
+            "merge_ok must be omitted when root_status == Done and merge_blocked is empty:\n{txt_done}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v62_readonly_directory_load_jsonl_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "egg_mind_ro_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("state.jsonl");
+        let lock_path = dir.join("state.jsonl.lock");
+
+        EggMind::append_jsonl(
+            &log_path,
+            &EggEvent::V4 {
+                inner: UnifiedEvent::Init {
+                    root_idea: "ro_idea".into(),
+                },
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Make directory read-only (0555) so creating `.lock` fails with PermissionDenied
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let load_res = EggMind::load_jsonl(&log_path);
+        let append_res = EggMind::append_jsonl(
+            &log_path,
+            &EggEvent::V4 {
+                inner: UnifiedEvent::DefineSpec {
+                    name: "s1".into(),
+                    dom: TyExpr::Unit,
+                    cod: TyExpr::Unit,
+                },
+            },
+        );
+
+        // Restore permissions before asserting so cleanup always happens
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mem = load_res.expect("read-only load_jsonl must fall back cleanly without .lock");
+        let snap = mem.tick().expect("tick on loaded RO log");
+        assert_eq!(snap.root_status, RootStatus::Active);
+        assert!(
+            append_res.is_err(),
+            "mutating append_jsonl must still fail on read-only directory"
+        );
     }
 }

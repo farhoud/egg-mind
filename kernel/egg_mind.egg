@@ -276,6 +276,7 @@
        (artifact-meta a author _sha)
        (!= actor author)
        (valid-artifact a)
+       (valid-facet a m)
        (valid-artifact harness))
       ((set (perf-lo name m) l)
        (set (perf-hi name m) h))
@@ -571,22 +572,27 @@
 (function htn-state (i64 String) i64 :merge (| old new))
 (function choice-state (i64 Choice) i64 :merge (| old new))
 
+;; Dedicated branch-capping phase run BEFORE `reduce` so `CapBranch` can NEVER
+;; fire in the same e-graph iteration as `$DONE`-producing rules and collapse `$DONE == $DEAD`.
+(ruleset cap_branches)
+(rule ((branch-capped g) (!= g $DONE)) ((union g $DEAD)) :ruleset cap_branches)
+
 (ruleset reduce)
 
-(rule ((branch-capped g) (!= g $DONE)) ((union g $DEAD)) :ruleset reduce)
-
-(rewrite (Explore topic) $DONE
-         :when ((explore-done topic art) (valid-artifact art) (explore-verified art))
-         :ruleset reduce)
+(rule ((= g (Explore topic)) (!= g $DEAD)
+       (explore-done topic art) (valid-artifact art) (explore-verified art))
+      ((union g $DONE))
+      :ruleset reduce)
 
 ;; BRIDGE 1: RefineTerm(t) -> $DONE when `t` is well-typed, Proven (status=2), and clean!
-(rule ((= g (RefineTerm t)) (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0))
+(rule ((= g (RefineTerm t)) (!= g $DEAD)
+       (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0))
       ((union g $DONE))
       :ruleset reduce)
 
 ;; BRIDGE 2: RequireTerm(t, tag, pred) -> $DONE when `t` is Proven & clean AND a verified
 ;; artifact refining `t` meets hard multi-objective `pred`! Yields on `tag` (never on $DONE!).
-(rule ((= g (RequireTerm t tag p))
+(rule ((= g (RequireTerm t tag p)) (!= g $DEAD)
        (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0)
        (implements t a) (= a (ArtId name))
        (valid-artifact a) (artifact-verified a)
@@ -596,7 +602,7 @@
 
 ;; BRIDGE 3: WantDepTerm(t, slot) -> $DONE when `t` is Proven & clean AND its verified
 ;; artifact actually `uses` the winning artifact bound to `slot`!
-(rule ((= g (WantDepTerm t slot))
+(rule ((= g (WantDepTerm t slot)) (!= g $DEAD)
        (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0)
        (selected-winner slot win_art) (valid-artifact win_art)
        (implements t a) (valid-artifact a) (artifact-verified a)
@@ -605,35 +611,39 @@
       :ruleset reduce)
 
 ;; HTN dynamic refinement completion
-(rule ((= g (HtnTask hid)) (valid-refines hid _pid sub) (= sub $DONE))
+(rule ((= g (HtnTask hid)) (!= g $DEAD) (valid-refines hid _pid sub) (= sub $DONE))
       ((union g $DONE)) :ruleset reduce)
 
-;; Graded epistemic Gate
-(rewrite (Gate h _k) $DONE :when ((valid-adjudicated h 1)) :ruleset reduce)
-(rewrite (Gate h _k) $DEAD :when ((valid-adjudicated h 2)) :ruleset reduce)
-(rewrite (Gate h k) $DONE :when ((>= (sup-tier h) k) (< (ref-tier h) k)) :ruleset reduce)
-(rewrite (Gate h k) $DEAD :when ((>= (ref-tier h) k) (< (sup-tier h) k)) :ruleset reduce)
+;; Graded epistemic Gate (guarded so capped/settled goals never merge $DONE == $DEAD)
+(rule ((= g (Gate h _k)) (!= g $DEAD) (valid-adjudicated h 1))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (Gate h _k)) (!= g $DONE) (valid-adjudicated h 2))
+      ((union g $DEAD)) :ruleset reduce)
+(rule ((= g (Gate h k)) (!= g $DEAD) (>= (sup-tier h) k) (< (ref-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (Gate h k)) (!= g $DONE) (>= (ref-tier h) k) (< (sup-tier h) k))
+      ((union g $DEAD)) :ruleset reduce)
 
-;; Complete Goal combinator laws
-(rewrite (GAnd $DONE g) g :ruleset reduce)
-(rewrite (GAnd g $DONE) g :ruleset reduce)
-(rewrite (GAnd $DEAD _g) $DEAD :ruleset reduce)
-(rewrite (GAnd _g $DEAD) $DEAD :ruleset reduce)
-(rewrite (GAnd g g) g :ruleset reduce)
+;; Complete Goal combinator laws (guarded against $DONE/$DEAD collapse on capped composites)
+(rule ((= w (GAnd $DONE g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GAnd g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GAnd $DEAD _g)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (GAnd _g $DEAD)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (GAnd g g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
 
-(rewrite (GOr $DONE _g) $DONE :ruleset reduce)
-(rewrite (GOr _g $DONE) $DONE :ruleset reduce)
-(rewrite (GOr $DEAD g) g :ruleset reduce)
-(rewrite (GOr g $DEAD) g :ruleset reduce)
-(rewrite (GOr g g) g :ruleset reduce)
+(rule ((= w (GOr $DONE _g)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (GOr _g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (GOr $DEAD g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GOr g $DEAD)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GOr g g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
 
-(rewrite (Fallback $DONE _b) $DONE :ruleset reduce)
-(rewrite (Fallback $DEAD b) b :ruleset reduce)
+(rule ((= w (Fallback $DONE _b)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (Fallback $DEAD b)) (!= w $DEAD) (!= w $DONE)) ((union w b)) :ruleset reduce)
 
-(rewrite (Then $DONE g) g :ruleset reduce)
-(rewrite (Then $DEAD _g) $DEAD :ruleset reduce)
-(rewrite (Then g $DONE) g :ruleset reduce)
-(rewrite (Then _g $DEAD) $DEAD :ruleset reduce)
+(rule ((= w (Then $DONE g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (Then $DEAD _g)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (Then g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (Then _g $DEAD)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
 
 ;; Score settled OpenBestOf contenders via intensional perf-lo (Max) or -perf-hi (Min)
 ;; (conservative bound: uses guaranteed worst-case lo for Max and hi for Min!)
@@ -705,6 +715,8 @@
 
 (rule ((want-sla m t_lo t_hi)
        (= l (perf-lo name m)) (= h (perf-hi name m))
+       (valid-artifact (ArtId name))
+       (not-stale (ArtId name))
        (>= (artifact-status name) 2)
        (<= l h) (>= l t_lo) (<= h t_hi))
       ((perf-sla-achieved m t_lo t_hi name))
@@ -905,8 +917,12 @@
 
 (ruleset patch_sheaf)
 
-;; Auto-discover merge pairs when an integrating artifact `uses` two distinct valid worktree artifacts
-(rule ((uses _integ a1 _f1) (uses _integ a2 _f2) (!= a1 a2))
+;; Auto-discover merge pairs when a valid non-stale integrating artifact `uses`
+;; two distinct valid non-stale worktree artifacts
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (!= a1 a2)
+       (valid-artifact integ) (not-stale integ)
+       (valid-artifact a1) (not-stale a1)
+       (valid-artifact a2) (not-stale a2))
       ((merge-pair a1 a2))
       :ruleset patch_sheaf)
 
@@ -953,9 +969,23 @@
       ((merge-blocked a1 a2 "sheaf-gluing-obstruction"))
       :ruleset patch_sheaf)
 
+(ruleset taint_cleanup)
+
+(rule ((tainted-all a))
+      ((delete (valid-artifact a)) (delete (not-stale a)))
+      :ruleset taint_cleanup)
+(rule ((tainted-facet a f))
+      ((delete (valid-facet a f)))
+      :ruleset taint_cleanup)
+(rule ((tainted-all a) (valid-facet a f))
+      ((delete (valid-facet a f)))
+      :ruleset taint_cleanup)
+
 (ruleset merge_strat)
 
-(rule ((merge-pair a1 a2) (patch-merge-clean a1 a2) (sheaf-glued a1 a2))
+(rule ((merge-pair a1 a2) (patch-merge-clean a1 a2) (sheaf-glued a1 a2)
+       (valid-artifact a1) (not-stale a1)
+       (valid-artifact a2) (not-stale a2))
       ((merge-ready a1 a2))
       :ruleset merge_strat)
 

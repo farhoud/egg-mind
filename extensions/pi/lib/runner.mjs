@@ -4,16 +4,19 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildGoal, parseTermExpr, stripSpecPrefix } from './dsl.mjs';
+import { buildGoal, parseTermExpr } from './dsl.mjs';
 import {
+  findContenderHandleKey,
   handlePriority,
-  handlesPath,
-  interfacesPath,
+  hasState,
+  normalizeSpecFilter,
+  readEventLines,
   readJsonFile,
+  sidecarPathReadOnly,
   statePath,
 } from './state.mjs';
 
@@ -86,7 +89,7 @@ export function extractFrontierLeaves(snap) {
 }
 
 export function formatHandlesSection(root, maxChars = Infinity, { frontierLeaves } = {}) {
-  const map = readJsonFile(handlesPath(root), {});
+  const map = readJsonFile(sidecarPathReadOnly(root, 'handles.json'), {});
   const activePlan = typeof map._active_plan === 'string' && map._active_plan.trim()
     ? map._active_plan.trim()
     : undefined;
@@ -171,13 +174,81 @@ export async function nextStepWithHandles(root, maxChars = 1500) {
   return handlesStr ? `${snap}\n\n${handlesStr}` : snap;
 }
 
-export function formatInterfacesSection(root, { spec, includeUnproven = false, maxChars = 1500, compact = false } = {}) {
-  const map = readJsonFile(interfacesPath(root), {});
-  const specFilter = spec && String(spec).trim() ? stripSpecPrefix(String(spec), 'egg_interfaces.spec') : undefined;
+function formatInterfaceRow(r, entryBudget) {
+  const status = r.proven ? 'proven' : 'draft';
+  const prefix = `- **${r.spec_name}** (\`${r.art_id}\`, ${status}): `;
+  const budget = Math.max(prefix.length + 16, entryBudget);
+
+  // Tier 1: full paths + [symbols] + signatures
+  const tier1 = r.entries
+    .map((e) => {
+      const syms = e.symbols?.length ? e.symbols.join(', ') : '*';
+      const sig = e.signature ? ` — \`${e.signature}\`` : '';
+      return `\`${e.file}\`: [${syms}]${sig}`;
+    })
+    .join('; ');
+  if (prefix.length + tier1.length <= budget) {
+    return prefix + tier1;
+  }
+
+  // Tier 2: trim verbose signatures first, keep file paths + [symbols]
+  const tier2 = r.entries
+    .map((e) => {
+      const syms = e.symbols?.length ? e.symbols.join(', ') : '*';
+      return `\`${e.file}\`: [${syms}]`;
+    })
+    .join('; ');
+  if (prefix.length + tier2.length <= budget) {
+    return prefix + tier2;
+  }
+
+  // Tier 3: prioritize file basenames + [exports], appending `…` inside the entry rather than dropping it
+  const avail = Math.max(12, budget - prefix.length);
+  const parts = [];
+  let curLen = 0;
+  let trimmed = false;
+  for (let i = 0; i < r.entries.length; i++) {
+    const e = r.entries[i];
+    const base = path.basename(e.file || '');
+    const syms = e.symbols?.length ? e.symbols.join(', ') : '*';
+    const part = `\`${base}\`: [${syms}]`;
+    const sep = parts.length > 0 ? '; ' : '';
+    const needEllipsis = i < r.entries.length - 1 ? 1 : 0;
+    if (curLen + sep.length + part.length + needEllipsis <= avail) {
+      parts.push(part);
+      curLen += sep.length + part.length;
+    } else {
+      if (parts.length === 0) {
+        const room = Math.max(8, avail - 1);
+        parts.push(part.slice(0, room).trimEnd() + '…');
+        return prefix + parts[0];
+      }
+      trimmed = true;
+      break;
+    }
+  }
+  const body = parts.join('; ');
+  if (trimmed) {
+    return (prefix + body).slice(0, budget - 1).trimEnd() + '…';
+  }
+  return prefix + body;
+}
+
+export function formatInterfacesSection(
+  root,
+  { spec, includeUnproven = false, maxChars = 4500, maxEntryChars = 400, compact = false } = {}
+) {
+  const map = readJsonFile(sidecarPathReadOnly(root, 'interfaces.json'), {});
+  const specFilter = normalizeSpecFilter(spec);
   const rows = Object.values(map).filter((item) => {
     if (!item || typeof item !== 'object') return false;
     if (!includeUnproven && item.proven !== true) return false;
-    if (specFilter && item.spec_name !== specFilter) return false;
+    if (specFilter) {
+      const itemSpec = normalizeSpecFilter(item.spec_name);
+      const itemImpl = normalizeSpecFilter(item.implements);
+      const artMatches = typeof item.art_id === 'string' && item.art_id.startsWith(specFilter);
+      if (itemSpec !== specFilter && itemImpl !== specFilter && !artMatches) return false;
+    }
     return Array.isArray(item.entries) && item.entries.length > 0;
   });
   if (rows.length === 0) {
@@ -191,7 +262,7 @@ export function formatInterfacesSection(root, { spec, includeUnproven = false, m
     let cur = 'Proven Interfaces: '.length;
     for (const r of rows) {
       const entryStr = r.entries
-        .map((e) => `${e.file}${e.symbols?.length ? `(${e.symbols.join(',')})` : ''}`)
+        .map((e) => `${path.basename(e.file || '')}${e.symbols?.length ? `(${e.symbols.join(',')})` : ''}`)
         .join(', ');
       const chunk = `${r.spec_name} [${r.art_id}]: ${entryStr}`;
       const sep = parts.length > 0 ? '; ' : '';
@@ -209,28 +280,411 @@ export function formatInterfacesSection(root, { spec, includeUnproven = false, m
   const header = `## Proven Interface Map${specFilter ? ` (spec: ${specFilter})` : ''}`;
   const lines = [header];
   let curLen = header.length;
-  for (const r of rows) {
-    const status = r.proven ? 'proven' : 'draft';
-    const detail = r.entries
-      .map((e) => {
-        const syms = e.symbols?.length ? e.symbols.join(', ') : '*';
-        const sig = e.signature ? ` — \`${e.signature}\`` : '';
-        return `\`${e.file}\`: [${syms}]${sig}`;
-      })
-      .join('; ');
-    const line = `- **${r.spec_name}** (\`${r.art_id}\`, ${status}): ${detail}`;
-    if (curLen + 1 + line.length > maxChars - 16) {
-      lines.push('…(truncated)');
+  let shown = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const remainingRowsAfter = rows.length - (i + 1);
+    const moreReserve = remainingRowsAfter > 0 ? `\n…(+${remainingRowsAfter} more)`.length : 0;
+    const avail = maxChars - curLen - 1 - moreReserve;
+    if (shown > 0 && avail < 80) {
+      const omitted = rows.length - shown;
+      const moreLine = `…(+${omitted} more)`;
+      if (curLen + 1 + moreLine.length <= maxChars) lines.push(moreLine);
+      break;
+    }
+    const entryBudget =
+      shown === 0
+        ? Math.max(80, Math.min(maxEntryChars, maxChars - curLen - 1))
+        : Math.min(maxEntryChars, avail);
+    const line = formatInterfaceRow(rows[i], entryBudget);
+    if (shown > 0 && curLen + 1 + line.length + moreReserve > maxChars) {
+      const omitted = rows.length - shown;
+      const moreLine = `…(+${omitted} more)`;
+      if (curLen + 1 + moreLine.length <= maxChars) lines.push(moreLine);
       break;
     }
     lines.push(line);
     curLen += 1 + line.length;
+    shown++;
   }
   const out = lines.join('\n');
-  return out.length <= maxChars ? out : out.slice(0, maxChars - 14) + '\n…(truncated)';
+  return out.length <= maxChars ? out : out.slice(0, Math.max(1, maxChars - 1)) + '…';
 }
 
 export const formatInterfacesCard = formatInterfacesSection;
+
+const SLA_NEG_INF = -1e8;
+const SLA_POS_INF = 1e8;
+
+export function formatSlaBound(minLo, maxHi) {
+  const hasLo = Number.isFinite(minLo) && minLo > SLA_NEG_INF;
+  const hasHi = Number.isFinite(maxHi) && maxHi < SLA_POS_INF;
+  if (hasLo && hasHi) {
+    return minLo === maxHi ? `== ${minLo}` : `[${minLo}, ${maxHi}]`;
+  }
+  if (hasLo) return `>= ${minLo}`;
+  if (hasHi) return `<= ${maxHi}`;
+  return 'unbounded';
+}
+
+function checkSlaPass(lo, hi, bound) {
+  if (!bound) return null;
+  const hasLo = Number.isFinite(bound.min_lo) && bound.min_lo > SLA_NEG_INF;
+  const hasHi = Number.isFinite(bound.max_hi) && bound.max_hi < SLA_POS_INF;
+  if (hasLo && lo < bound.min_lo) return false;
+  if (hasHi && hi > bound.max_hi) return false;
+  return true;
+}
+
+function extractSpillFromText(root, text, fallbackArtId) {
+  let reportPath = null;
+  if (typeof text === 'string') {
+    const m = text.match(/\[([^\]]+\.(?:md|txt))\]\s*$/i);
+    if (m) reportPath = m[1].trim();
+  }
+  if (!reportPath && fallbackArtId) {
+    const safeId = fallbackArtId.replace(/[^A-Za-z0-9_.-]/g, '_');
+    const candidate = `.egg-memory/rejections/${safeId}.md`;
+    if (existsSync(path.join(root, candidate))) {
+      reportPath = candidate;
+    }
+  }
+  if (!reportPath) return { reportPath: null, content: null };
+  const absPath = path.isAbsolute(reportPath) ? reportPath : path.join(root, reportPath);
+  if (!existsSync(absPath)) return { reportPath, content: null };
+  try {
+    const raw = readFileSync(absPath, 'utf8').trim();
+    const cleaned = raw.replace(/^#\s*(?:Rejection|Flaw):[^\n]*\n+/i, '').trim();
+    return { reportPath, content: cleaned || raw };
+  } catch {
+    return { reportPath, content: null };
+  }
+}
+
+function termToDisplay(term) {
+  if (!term || typeof term !== 'object') return '-';
+  if (typeof term.SpecAtom === 'string') return `spec:${term.SpecAtom}`;
+  if (Array.isArray(term.Compose)) return `compose(${termToDisplay(term.Compose[0])}, ${termToDisplay(term.Compose[1])})`;
+  if (Array.isArray(term.And)) return `and(${termToDisplay(term.And[0])}, ${termToDisplay(term.And[1])})`;
+  return JSON.stringify(term);
+}
+
+function truncateBlock(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 16) return text.slice(0, Math.max(1, maxChars - 1)) + '…';
+  return text.slice(0, maxChars - 14).trimEnd() + '\n…(truncated)';
+}
+
+/**
+ * Read-only structured inspection of `.egg-memory/state.jsonl`, `.egg-memory/rejections/*.md`,
+ * and `.egg-memory/harnesses.json`.
+ */
+export function formatInspectReport(
+  root,
+  { section = 'all', artId, spec, maxChars = 3500 } = {}
+) {
+  if (!hasState(root)) {
+    return 'egg-mind not initialized in this workspace — call egg_init first.';
+  }
+  const validSections = new Set(['all', 'rejections', 'slas', 'flaws', 'evidence', 'artifacts']);
+  const sec = typeof section === 'string' && section.trim() ? section.trim().toLowerCase() : 'all';
+  if (!validSections.has(sec)) {
+    throw new Error(
+      `egg_inspect: invalid section "${section}" (expected all|rejections|slas|flaws|evidence|artifacts)`
+    );
+  }
+  const rawMax = Number(maxChars);
+  const budget = Math.max(400, Math.min(12000, Number.isFinite(rawMax) ? Math.floor(rawMax) : 3500));
+  const artFilter = typeof artId === 'string' && artId.trim() ? artId.trim() : undefined;
+  const specFilter = normalizeSpecFilter(spec);
+
+  const events = readEventLines(root);
+  const harnesses = readJsonFile(sidecarPathReadOnly(root, 'harnesses.json'), {});
+
+  const artifacts = new Map();
+  const artifactOrder = [];
+  const slas = new Map();
+  const evalPerfByArt = new Map();
+  const rejections = [];
+  const flaws = [];
+  const evidence = [];
+
+  for (const ev of events) {
+    if (ev.event === 'RegisterArtifact' && typeof ev.record?.id === 'string') {
+      const id = ev.record.id;
+      const specAtom =
+        ev.record.implements && typeof ev.record.implements.SpecAtom === 'string'
+          ? ev.record.implements.SpecAtom
+          : undefined;
+      const rec = {
+        id,
+        author: ev.record.author || 'unknown',
+        implementsSpec: specAtom,
+        implementsStr: termToDisplay(ev.record.implements),
+        retracted: false,
+        retractReason: '',
+        supersededBy: [],
+        hasMech: false,
+        criticActors: new Set(),
+        topics: new Set(),
+      };
+      artifacts.set(id, rec);
+      artifactOrder.push(rec);
+    } else if (ev.event === 'RetractArtifact' && typeof ev.art_id === 'string') {
+      const a = artifacts.get(ev.art_id);
+      if (a) {
+        a.retracted = true;
+        a.retractReason = ev.reason || '';
+      }
+    } else if (ev.event === 'SupersedeArtifact' && typeof ev.old_art === 'string') {
+      const a = artifacts.get(ev.old_art);
+      if (a && typeof ev.new_art === 'string') a.supersededBy.push(ev.new_art);
+    } else if (ev.event === 'RecordCheckPass' && typeof ev.art_id === 'string') {
+      const a = artifacts.get(ev.art_id);
+      if (a) {
+        if (ev.kind === 'Mech') a.hasMech = true;
+        else if (ev.kind === 'Critic' && typeof ev.actor === 'string') a.criticActors.add(ev.actor);
+      }
+    } else if (
+      (ev.event === 'TagExploreArtifact' && typeof ev.art_id === 'string') ||
+      (ev.event === 'RecordExploreDone' && typeof ev.report_art === 'string')
+    ) {
+      const targetId = ev.event === 'TagExploreArtifact' ? ev.art_id : ev.report_art;
+      const a = artifacts.get(targetId);
+      if (a && typeof ev.topic === 'string') a.topics.add(ev.topic);
+    } else if (ev.event === 'SetSla' && typeof ev.metric === 'string') {
+      slas.set(ev.metric, { min_lo: Number(ev.min_lo), max_hi: Number(ev.max_hi) });
+    } else if (ev.event === 'RecordEvalPerf' && typeof ev.art_id === 'string') {
+      if (!evalPerfByArt.has(ev.art_id)) evalPerfByArt.set(ev.art_id, new Map());
+      evalPerfByArt.get(ev.art_id).set(ev.metric, {
+        metric: ev.metric,
+        lo: Number(ev.lo),
+        hi: Number(ev.hi),
+        actor: ev.actor || 'critic',
+      });
+    } else if (ev.event === 'RejectReview' && typeof ev.art_id === 'string') {
+      const targetSpec =
+        ev.target && typeof ev.target.SpecAtom === 'string' ? ev.target.SpecAtom : undefined;
+      rejections.push({
+        art_id: ev.art_id,
+        targetSpec,
+        targetStr: termToDisplay(ev.target),
+        feedback: String(ev.feedback || ''),
+      });
+    } else if (ev.event === 'FlagFlaw' && typeof ev.art_id === 'string') {
+      flaws.push({
+        art_id: ev.art_id,
+        facet: ev.facet || '*',
+        reason: String(ev.reason || ''),
+      });
+    } else if (ev.event === 'RecordEvidence') {
+      evidence.push({
+        ev_id: ev.ev_id || '',
+        claim: ev.hyp?.claim || '',
+        scope: ev.hyp?.scope || 'global',
+        polarity: ev.polarity || 'Supports',
+        tier: ev.tier ?? 2,
+        art_id: ev.art_id || '',
+        facet: ev.facet || '*',
+      });
+    }
+  }
+
+  const matchesFilter = (itemArtId, itemSpec) => {
+    if (artFilter && itemArtId !== artFilter) return false;
+    if (specFilter) {
+      const art = itemArtId ? artifacts.get(itemArtId) : undefined;
+      const specHit = itemSpec === specFilter || art?.implementsSpec === specFilter;
+      const artPrefixHit = typeof itemArtId === 'string' && itemArtId.startsWith(specFilter);
+      if (!specHit && !artPrefixHit) return false;
+    }
+    return true;
+  };
+
+  // Render individual sections
+  const renderRejections = (secBudget) => {
+    const filtered = rejections.filter((r) => matchesFilter(r.art_id, r.targetSpec));
+    if (filtered.length === 0) return sec === 'rejections' ? '## Rejections\n(none)' : '';
+    const perItemCap = Math.max(200, Math.floor((secBudget - 30) / filtered.length));
+    const lines = [`## Rejections (${filtered.length})`];
+    for (const r of filtered) {
+      const spill = extractSpillFromText(root, r.feedback, r.art_id);
+      const body = spill.content || r.feedback;
+      const pathTag = spill.reportPath ? ` [${spill.reportPath}]` : '';
+      const entryPrefix = `- **${r.art_id}** (${r.targetStr})${pathTag}: `;
+      const maxBody = Math.max(80, perItemCap - entryPrefix.length);
+      const trimmedBody =
+        body.length <= maxBody ? body : body.slice(0, maxBody - 1).trimEnd() + '…';
+      lines.push(entryPrefix + trimmedBody);
+    }
+    return truncateBlock(lines.join('\n'), secBudget);
+  };
+
+  const renderSlas = (secBudget) => {
+    const slaEntries = [...slas.entries()];
+    const perfRows = [];
+    for (const [id, metricMap] of evalPerfByArt.entries()) {
+      if (!matchesFilter(id, undefined)) continue;
+      perfRows.push([id, [...metricMap.values()]]);
+    }
+    if (slaEntries.length === 0 && perfRows.length === 0) {
+      return sec === 'slas' ? '## SLAs & Eval Perf\n(none)' : '';
+    }
+    const lines = ['## SLAs & Eval Perf'];
+    if (slaEntries.length > 0) {
+      const boundsStr = slaEntries
+        .map(([m, b]) => `\`${m}\` ${formatSlaBound(b.min_lo, b.max_hi)}`)
+        .join(', ');
+      lines.push(`- Targets: ${boundsStr}`);
+    }
+    for (const [id, metrics] of perfRows) {
+      const parts = metrics.map((m) => {
+        const valStr = m.lo === m.hi ? String(m.lo) : `[${m.lo}, ${m.hi}]`;
+        const verdict = checkSlaPass(m.lo, m.hi, slas.get(m.metric));
+        const tag = verdict === true ? ' PASS' : verdict === false ? ' FAIL' : '';
+        return `${m.metric}=${valStr}${tag}`;
+      });
+      lines.push(`- \`${id}\`: ${parts.join(', ')}`);
+    }
+    return truncateBlock(lines.join('\n'), secBudget);
+  };
+
+  const renderFlaws = (secBudget) => {
+    const filtered = flaws.filter((f) => matchesFilter(f.art_id, undefined));
+    if (filtered.length === 0) return sec === 'flaws' ? '## Active Flaws\n(none)' : '';
+    const perItemCap = Math.max(160, Math.floor((secBudget - 30) / filtered.length));
+    const lines = [`## Active Flaws (${filtered.length})`];
+    for (const f of filtered) {
+      const spill = extractSpillFromText(root, f.reason, undefined);
+      const body = spill.content || f.reason;
+      const pathTag = spill.reportPath ? ` [${spill.reportPath}]` : '';
+      const entryPrefix = `- **${f.art_id}** (facet \`${f.facet}\`)${pathTag}: `;
+      const maxBody = Math.max(60, perItemCap - entryPrefix.length);
+      const trimmedBody =
+        body.length <= maxBody ? body : body.slice(0, maxBody - 1).trimEnd() + '…';
+      lines.push(entryPrefix + trimmedBody);
+    }
+    return truncateBlock(lines.join('\n'), secBudget);
+  };
+
+  const renderEvidence = (secBudget) => {
+    const filteredEv = evidence.filter((e) => matchesFilter(e.art_id, undefined));
+    const harnessRows = Object.values(harnesses).filter(
+      (h) => h && typeof h === 'object' && typeof h.id === 'string' && matchesFilter(h.id, undefined)
+    );
+    if (filteredEv.length === 0 && harnessRows.length === 0) {
+      return sec === 'evidence' ? '## Evidence & Harnesses\n(none)' : '';
+    }
+    const lines = [`## Evidence & Harnesses (${filteredEv.length} evidence, ${harnessRows.length} harnesses)`];
+    for (const h of harnessRows) {
+      const ov = h.oracle_verified === true ? 'oracle_verified=true' : 'oracle_verified=false';
+      const evNote = h.oracle_evidence ? ` — ${h.oracle_evidence}` : '';
+      lines.push(`- Harness \`${h.id}\` (${ov})${evNote}`);
+    }
+    for (const e of filteredEv) {
+      lines.push(
+        `- [${e.polarity} T${e.tier}] \`${e.art_id}\` (${e.scope}): ${e.claim}`
+      );
+    }
+    return truncateBlock(lines.join('\n'), secBudget);
+  };
+
+  const renderArtifacts = (secBudget) => {
+    const filtered = artifactOrder.filter((a) => matchesFilter(a.id, a.implementsSpec));
+    if (filtered.length === 0) return sec === 'artifacts' ? '## Artifacts\n(none)' : '';
+    const lines = [`## Artifacts (${filtered.length})`];
+    for (const a of filtered) {
+      const flags = [];
+      let hasIndepCritic = false;
+      for (const actor of a.criticActors) {
+        if (!a.author || actor !== a.author) {
+          hasIndepCritic = true;
+          break;
+        }
+      }
+      if (a.hasMech && hasIndepCritic) flags.push('proven');
+      else {
+        if (a.hasMech) flags.push('mech');
+        if (hasIndepCritic) flags.push('critic');
+      }
+      if (a.topics.size > 0) flags.push(`explore:${[...a.topics].join(',')}`);
+      if (harnesses[a.id]) {
+        flags.push(harnesses[a.id].oracle_verified ? 'harness:oracle_ok' : 'harness:unverified');
+      }
+      if (a.retracted) flags.push('RETRACTED');
+      if (a.supersededBy.length > 0) flags.push(`superseded->${a.supersededBy.join(',')}`);
+      const flagStr = flags.length ? ` [${flags.join(', ')}]` : '';
+      lines.push(`- \`${a.id}\` (${a.implementsStr}, by ${a.author})${flagStr}`);
+    }
+    return truncateBlock(lines.join('\n'), secBudget);
+  };
+
+  if (sec !== 'all') {
+    const renderers = {
+      rejections: renderRejections,
+      slas: renderSlas,
+      flaws: renderFlaws,
+      evidence: renderEvidence,
+      artifacts: renderArtifacts,
+    };
+    return renderers[sec](budget);
+  }
+
+  const filterBits = [];
+  if (artFilter) filterBits.push(`art_id=${artFilter}`);
+  if (specFilter) filterBits.push(`spec=${specFilter}`);
+  const title = `# egg-mind Inspect${filterBits.length ? ` (${filterBits.join(', ')})` : ''}`;
+
+  const order = [
+    ['rejections', renderRejections],
+    ['slas', renderSlas],
+    ['flaws', renderFlaws],
+    ['evidence', renderEvidence],
+    ['artifacts', renderArtifacts],
+  ];
+
+  // Probe full blocks first to see which sections have content
+  const probes = order
+    .map(([name, fn]) => ({ name, fn, full: fn(budget) }))
+    .filter((p) => p.full.length > 0);
+
+  if (probes.length === 0) {
+    return `${title}\n(no matching entries)`;
+  }
+
+  const totalFull = title.length + probes.reduce((acc, p) => acc + 2 + p.full.length, 0);
+  if (totalFull <= budget) {
+    return [title, ...probes.map((p) => p.full)].join('\n\n');
+  }
+
+  // Allocate budget fairly across non-empty sections so short sections keep full content and long ones share remainder
+  const availForSections = Math.max(200, budget - title.length - 2 * probes.length);
+  const allocations = new Map();
+  let remainingBudget = availForSections;
+  const remainingProbes = [...probes];
+  while (remainingProbes.length > 0) {
+    const share = Math.max(120, Math.floor(remainingBudget / remainingProbes.length));
+    let progressed = false;
+    for (let i = remainingProbes.length - 1; i >= 0; i--) {
+      if (remainingProbes[i].full.length <= share) {
+        allocations.set(remainingProbes[i].name, remainingProbes[i].full.length);
+        remainingBudget -= remainingProbes[i].full.length;
+        remainingProbes.splice(i, 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) {
+      const eqShare = Math.max(120, Math.floor(remainingBudget / remainingProbes.length));
+      for (const p of remainingProbes) {
+        allocations.set(p.name, eqShare);
+      }
+      break;
+    }
+  }
+
+  const rendered = probes.map((p) => p.fn(allocations.get(p.name) || 200));
+  return truncateBlock([title, ...rendered].join('\n\n'), budget);
+}
 
 export async function readGitSummary(root) {
   try {
@@ -254,7 +708,7 @@ export async function buildCompactionStateCard(root, reason = 'compact') {
   const header = `[Egg Memory State Card | reason=${reason} | git=${gitInfo}]`;
   const ifaceSlice = formatInterfacesSection(root, { maxChars: 200, compact: true });
   const toolsHint =
-    'Tools: egg_submit({id,implements,dom,cod,topic?,exports?,kind?}) | egg_verify({action,art_id,oracle_verified?,report_path?}) | egg_close({action,choice|target})';
+    'Tools: egg_inspect | egg_interfaces | egg_submit({id,implements,files?,exports?,kind?}) | egg_verify({action,art_id,oracle_verified?}) | egg_close({action,choice|target})';
   const guardrail =
     'Guardrail: Stay in coordinator role — delegate coding/debugging to workers on open leaf:* handles; avoid solo-editing implementation files.';
 
@@ -277,8 +731,53 @@ export const buildPostCompactCard = buildCompactionStateCard;
 export function resolveLeaseGoal(root, target, legacyGoal) {
   if (typeof target === 'string' && target.trim()) {
     const key = target.trim();
-    const map = readJsonFile(handlesPath(root), {});
+    const map = readJsonFile(sidecarPathReadOnly(root, 'handles.json'), {});
+    // Direct handle lookup (intentionally resolves closed contenders too so cap_branch/uncap_branch work post-close_choice!)
     if (map[key]?.goal) return map[key].goal;
+
+    // Contender alias lookup (`refine:spec:<name>`, `spec:<name>`, or bare contender spec name -> contender's exact RequireTerm goal)
+    const contenderKey = findContenderHandleKey(map, key);
+    if (contenderKey && map[contenderKey]?.goal) {
+      return map[contenderKey].goal;
+    }
+
+    // Fallback: scan AddCandidate events in state.jsonl for contender goals if handles.json is missing/stale
+    const events = readEventLines(root);
+    let candSpec = null;
+    if (key.startsWith('contender:')) {
+      const parts = key.split(':');
+      if (parts.length >= 3) {
+        const ch = parts[1];
+        const app = parts.slice(2).join(':');
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i];
+          if (ev.event === 'AddCandidate' && ev.choice === ch && ev.approach_id === app && ev.subgoal) {
+            return ev.subgoal;
+          }
+        }
+      }
+    } else if (key.startsWith('refine:')) {
+      const inner = key.slice('refine:'.length).trim();
+      candSpec = inner.startsWith('spec:') ? inner.slice('spec:'.length).trim() : inner;
+    } else if (key.startsWith('spec:')) {
+      candSpec = key.slice('spec:'.length).trim();
+    } else if (!key.includes(':') && !key.includes('(')) {
+      candSpec = key;
+    }
+    if (candSpec) {
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i];
+        if (
+          ev.event === 'AddCandidate' &&
+          ev.subgoal &&
+          (ev.target_tag === candSpec ||
+            ev.subgoal?.RequireTerm?.term?.SpecAtom === candSpec ||
+            ev.subgoal?.RequireTerm?.tag === candSpec)
+        ) {
+          return ev.subgoal;
+        }
+      }
+    }
 
     const firstColon = key.indexOf(':');
     if (firstColon > 0) {

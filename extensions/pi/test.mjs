@@ -6,6 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import registerEggMemory, {
   buildGoal,
+  buildRoleInvariants,
+  detectEggRole,
+  formatInspectReport,
+  formatSlaBound,
   parseTermExpr,
   parseTy,
   resolveEggBin,
@@ -68,9 +72,10 @@ async function testV4Compatibility() {
 
   try {
     const { pi: parentPi, tools: parentTools, commands, events } = makeMockPi();
-    assert.equal(parentTools.size, 12, 'expected 12 egg v6 tools (11 v5 + egg_interfaces)');
+    assert.equal(parentTools.size, 13, 'expected 13 egg v0.6.2 tools (12 v0.6.1 + egg_inspect)');
     assert.ok(parentTools.has('egg_decompose'), 'expected egg_decompose tool');
     assert.ok(parentTools.has('egg_interfaces'), 'expected egg_interfaces tool');
+    assert.ok(parentTools.has('egg_inspect'), 'expected egg_inspect tool');
     assert.ok(commands.has('egg'), 'expected /egg command');
     const parentCtx = { cwd: projectRoot, hasUI: false };
     parentPi._handlers.get('session_start')?.({}, parentCtx);
@@ -1084,6 +1089,7 @@ async function testV6Upgrades() {
     assert.match(advDecomp, /Advisory \(egg_decompose\):.*alpha_s1_a.*loc_estimate=450>400/);
 
     // 7. `egg_submit({ exports, brief_chars })` + `egg_interfaces` (unproven vs proven) + leaf handle pruning!
+    // Post-submit no longer spams `Advisory (egg_decompose)` clutter after code is already written.
     const advSubmit = await call(tools, idleCtx, 'egg_submit', {
       id: 'shared_core_v1',
       author: 'builder',
@@ -1095,7 +1101,7 @@ async function testV6Upgrades() {
         { file: 'src/core.mjs', symbols: ['initCore', 'CoreCtx'], signature: 'initCore(): CoreCtx' },
       ],
     });
-    assert.match(advSubmit, /Advisory \(egg_decompose\):.*shared_core_v1.*brief_chars=4200>4000/);
+    assert.doesNotMatch(advSubmit, /Advisory \(egg_decompose\):/, 'egg_submit must not spam post-submit size advisory');
 
     const ifacesBefore = await call(tools, idleCtx, 'egg_interfaces');
     assert.match(ifacesBefore, /No proven interfaces/);
@@ -1191,8 +1197,8 @@ async function testV6Upgrades() {
     assert.ok(snapHeavy.length <= 1500, `heavy snapshot exceeded 1500 chars: ${snapHeavy.length}`);
     assert.match(snapHeavy, /## Lease Handles \(for egg_lease target\)/, 'Lease Handles section must NEVER be starved');
 
-    // 11. Zero-Token Post-Compaction State Card (immediate idle + mid-loop + fallback without sendMessage + env guard)
-    // 11a. Idle `/compact` with `pi.sendMessage` -> delivers IMMEDIATELY right after compaction, no duplicate on before_agent_start
+    // 11. Zero-Token Post-Compaction State Card (immediate idle + Turn-0 mid-loop `context` hook + env guard)
+    // 11a. Idle `/compact` with `pi.sendMessage` -> delivers IMMEDIATELY right after compaction, no duplicate message on context/before_agent_start
     await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
     assert.equal(sentMessages.length, 1, 'idle session_compact with sendMessage must deliver immediately');
     assert.equal(sentMessages[0].opts?.triggerTurn, false);
@@ -1202,27 +1208,35 @@ async function testV6Upgrades() {
     assert.match(sentMessages[0].msg.content, /Guardrail: Stay in coordinator role/);
     assert.match(sentMessages[0].msg.content, /Proven Interfaces:.*shared_core/);
     assert.match(sentMessages[0].msg.content, /## Lease Handles/);
+    const afterIdleCtxHook = await pi._handlers.get('context')?.({ messages: [] }, idleCtx);
+    assert.equal(afterIdleCtxHook, undefined, 'context hook must NOT double-inject after immediate idle sendMessage');
     const afterIdleCompact = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
-    assert.equal(afterIdleCompact, undefined, 'before_agent_start must NOT double-inject after immediate sendMessage');
+    assert.equal(afterIdleCompact?.message, undefined, 'before_agent_start must NOT double-inject state card after immediate sendMessage');
 
-    // 11b. Mid-loop compaction -> calls sendMessage(steer) immediately -> before_agent_start returns undefined
+    // 11b. Mid-loop compaction -> queues pendingCompactCard (NO steer sendMessage), delivers on Turn 0 via `context` hook!
     await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
-    assert.equal(sentMessages.length, 2, 'mid-loop session_compact must deliver via pi.sendMessage');
-    assert.equal(sentMessages[1].opts?.deliverAs, 'steer');
-    assert.equal(sentMessages[1].opts?.triggerTurn, false);
-    assert.equal(sentMessages[1].msg?.customType, 'egg-memory:state-card');
-    assert.ok(sentMessages[1].msg.content.length <= 1500);
+    assert.equal(sentMessages.length, 1, 'mid-loop session_compact must NOT send steer message via pi.sendMessage');
+    const ctxTurn0 = await pi._handlers.get('context')?.({ messages: [{ role: 'user', content: 'continue' }] }, busyCtx);
+    assert.ok(Array.isArray(ctxTurn0?.messages) && ctxTurn0.messages.length === 2, 'context hook must deliver Turn-0 state card');
+    const injectedCard = ctxTurn0.messages[1];
+    assert.equal(injectedCard.role, 'custom');
+    assert.equal(injectedCard.customType, 'egg-memory:state-card');
+    assert.equal(injectedCard.display, false);
+    assert.ok(injectedCard.content[0].text.length <= 1500);
+    assert.equal(await pi._handlers.get('context')?.({ messages: [] }, busyCtx), undefined, 'no duplicate on subsequent context hook');
     const afterMidLoop = await pi._handlers.get('before_agent_start')?.({}, busyCtx);
-    assert.equal(afterMidLoop, undefined, 'no double injection after mid-loop sendMessage');
+    assert.equal(afterMidLoop?.message, undefined, 'no double injection on before_agent_start after Turn-0 context card');
 
     // 11c. Env guard `EGG_DISABLE_COMPACT_CARD=1`
     process.env.EGG_DISABLE_COMPACT_CARD = '1';
     await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
     await pi._handlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
+    const disabledCtx = await pi._handlers.get('context')?.({ messages: [] }, busyCtx);
     const disabledTurn = await pi._handlers.get('before_agent_start')?.({}, idleCtx);
     delete process.env.EGG_DISABLE_COMPACT_CARD;
-    assert.equal(sentMessages.length, 2, 'EGG_DISABLE_COMPACT_CARD=1 must suppress sendMessage');
-    assert.equal(disabledTurn, undefined, 'EGG_DISABLE_COMPACT_CARD=1 must suppress before_agent_start card');
+    assert.equal(sentMessages.length, 1, 'EGG_DISABLE_COMPACT_CARD=1 must suppress sendMessage');
+    assert.equal(disabledCtx, undefined, 'EGG_DISABLE_COMPACT_CARD=1 must suppress context hook card');
+    assert.equal(disabledTurn?.message, undefined, 'EGG_DISABLE_COMPACT_CARD=1 must suppress before_agent_start card');
 
     // 12. `egg_observe(retract)` emits RetractArtifact + cleans interfaces.json and harnesses.json
     await call(tools, idleCtx, 'egg_observe', {
@@ -1258,9 +1272,13 @@ async function testV6Upgrades() {
       hi: 10,
       actor: 'critic',
     });
-    await call(tools, idleCtx, 'egg_close', { action: 'close_choice', choice: 'arch_v2' });
+    const snapAfterClose = await call(tools, idleCtx, 'egg_close', { action: 'close_choice', choice: 'arch_v2' });
     handles = JSON.parse(readFileSync(handlesFile, 'utf8'));
-    assert.ok(!Object.keys(handles).some((k) => k.startsWith('contender:arch_v2:')), 'close_choice must prune choice contender handles');
+    const archContenders = Object.entries(handles).filter(([k]) => k.startsWith('contender:arch_v2:'));
+    assert.ok(archContenders.length > 0, 'close_choice retains contender goal mappings for post-close cap_branch');
+    assert.ok(archContenders.every(([, v]) => v?.closed === true), 'close_choice must mark choice contender handles closed=true');
+    const leaseHandlesAfterClose = snapAfterClose.split('## Lease Handles (for egg_lease target)')[1] || '';
+    assert.doesNotMatch(leaseHandlesAfterClose, /`contender:arch_v2:/, 'closed contender handles must be hidden from active Lease Handles');
     assert.ok(!('leaf:alpha_s2' in handles), 'close_choice must prune exclusive leaf handles');
 
     // 14. `egg_plan(supersede_plan)` emits SupersedePlan + prunes old plan handles
@@ -1433,7 +1451,8 @@ async function testQFleetReplayHandlesZeroStarvation() {
 // ============================================================================
 async function testV061Fixes() {
   const pkg = JSON.parse(readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.6.1', 'package.json version must be 0.6.1');
+  assert.equal(pkg.version, '0.6.2', 'package.json version must be 0.6.2');
+  assert.deepEqual(pkg.pi, { extensions: ['./index.mjs'], skills: ['../../skills'] });
 
   const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v061-'));
   try {
@@ -1697,25 +1716,27 @@ async function testV061Fixes() {
       /spec "router_stage" has signature "FleetEnv -> FleetOut", but your stages produce "WrongStart -> WrongEnd"\. Start stages\[0\]\.dom with "FleetEnv" and end stages\[last\]\.cod with "FleetOut"\./
     );
 
-    // --- Fix #5a: Immediate post-compaction state card via `pi.sendMessage` AND fallback when `pi.sendMessage` is absent ---
-    // 1) With `pi.sendMessage` available (idle AND busy): delivers immediately, NO duplicate on before_agent_start!
+    // --- Fix #5a: Immediate idle post-compaction state card via `pi.sendMessage`, Turn-0 mid-loop via `context`, AND fallback when `pi.sendMessage` is absent ---
+    // 1) With `pi.sendMessage` available: idle delivers immediately, mid-loop delivers via `context` hook, NO duplicate on before_agent_start!
     await pi._handlers.get('session_compact')?.({ reason: 'auto' }, idleCtx);
-    assert.equal(sentMessages.length, 1, 'session_compact must immediately sendMessage when available');
+    assert.equal(sentMessages.length, 1, 'idle session_compact must immediately sendMessage when available');
     assert.equal(sentMessages[0].msg.customType, 'egg-memory:state-card');
     assert.equal(sentMessages[0].msg.display, false);
     assert.equal(sentMessages[0].opts.triggerTurn, false);
     assert.equal(
-      await pi._handlers.get('before_agent_start')?.({}, idleCtx),
+      (await pi._handlers.get('before_agent_start')?.({}, idleCtx))?.message,
       undefined,
       'before_agent_start must not duplicate state card after immediate sendMessage'
     );
 
     await pi._handlers.get('session_compact')?.({ reason: 'threshold' }, busyCtx);
-    assert.equal(sentMessages.length, 2);
-    assert.equal(sentMessages[1].opts.deliverAs, 'steer');
-    assert.equal(await pi._handlers.get('before_agent_start')?.({}, busyCtx), undefined);
+    assert.equal(sentMessages.length, 1, 'mid-loop session_compact must NOT call sendMessage(steer)');
+    const busyCtxRes = await pi._handlers.get('context')?.({ messages: [] }, busyCtx);
+    assert.equal(busyCtxRes?.messages?.length, 1);
+    assert.equal(busyCtxRes.messages[0].customType, 'egg-memory:state-card');
+    assert.equal((await pi._handlers.get('before_agent_start')?.({}, busyCtx))?.message, undefined);
 
-    // 2) Without `pi.sendMessage` (legacy / mock Pi): falls back cleanly to `before_agent_start` (once only!)
+    // 2) Without `pi.sendMessage` (legacy / mock Pi where `context` wasn't called): falls back cleanly to `before_agent_start` (once only!)
     const noSendHandlers = new Map();
     const noSendPi = {
       events: new EventEmitter(),
@@ -1727,12 +1748,12 @@ async function testV061Fixes() {
     noSendHandlers.get('session_start')?.({}, idleCtx);
     await noSendHandlers.get('session_compact')?.({ reason: 'manual' }, idleCtx);
     const fallbackCard = await noSendHandlers.get('before_agent_start')?.({}, idleCtx);
-    assert.ok(fallbackCard?.message, 'when pi.sendMessage is absent, before_agent_start must deliver state card');
+    assert.ok(fallbackCard?.message, 'when pi.sendMessage is absent and context not called, before_agent_start must deliver state card');
     assert.equal(fallbackCard.message.customType, 'egg-memory:state-card');
     assert.equal(fallbackCard.message.display, false);
     assert.ok(fallbackCard.message.content.length <= 1500);
     assert.equal(
-      await noSendHandlers.get('before_agent_start')?.({}, idleCtx),
+      (await noSendHandlers.get('before_agent_start')?.({}, idleCtx))?.message,
       undefined,
       'fallback state card must only fire once'
     );
@@ -1781,6 +1802,386 @@ async function testV061Fixes() {
   }
 }
 
+// ============================================================================
+// Suite 8: v0.6.2 Fixes & Features (egg_interfaces Per-Entry Budget & Broad Match,
+//          egg_inspect, egg_observe Auto-Resolve & Spill, Turn-0 Context Card,
+//          cap_branch Aliasing, One-Sided SLAs, egg_submit/egg_verify/egg_next_step
+//          Polish, Conditional Role-Aware before_agent_start & /egg Command)
+// ============================================================================
+async function testV062Features() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v062-'));
+  const emptyRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-empty-'));
+
+  try {
+    const { pi, tools, commands, sentMessages } = makeMockPi();
+    const notifications = [];
+    const uiCtx = {
+      cwd: projectRoot,
+      hasUI: true,
+      isIdle: () => true,
+      ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+    };
+    const busyCtx = { cwd: projectRoot, hasUI: false, isIdle: () => false };
+    const emptyCtx = {
+      cwd: emptyRoot,
+      hasUI: true,
+      isIdle: () => true,
+      ui: { notify: (msg, level) => notifications.push({ msg, level }) },
+    };
+    pi._handlers.get('session_start')?.({}, uiCtx);
+
+    // 1. Pre-init behavior: egg_next_step, egg_inspect, /egg, and before_agent_start (STRICTLY SILENT!)
+    const preNextStep = await call(tools, emptyCtx, 'egg_next_step');
+    assert.match(preNextStep, /not initialized.*egg_init/i);
+    const preInspect = await call(tools, emptyCtx, 'egg_inspect');
+    assert.equal(preInspect, 'egg-mind not initialized in this workspace — call egg_init first.');
+    assert.ok(!existsSync(path.join(emptyRoot, '.egg-memory')), 'read-only pre-init tools must not create .egg-memory/');
+
+    const silentStart = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'BASE' }, emptyCtx);
+    assert.equal(silentStart, undefined, 'before_agent_start must be strictly silent in uninitialized non-child session');
+
+    notifications.length = 0;
+    await commands.get('egg').handler('', emptyCtx);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].msg, /egg-mind not initialized.*egg_init.*egg-mind-coordinator/);
+
+    notifications.length = 0;
+    await commands.get('egg').handler('help', emptyCtx);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].msg, /\/egg \[status\]/);
+    assert.match(notifications[0].msg, /egg_inspect/);
+    assert.match(notifications[0].msg, /egg-mind-coordinator/);
+
+    // 2. One-sided SLAs in egg_init (min_lo only, max_hi only, and reject neither!)
+    const neitherErr = await callExpectError(tools, uiCtx, 'egg_init', {
+      root_idea: 'bad_sla_none',
+      slas: [{ metric: 'tests_passed' }],
+    });
+    assert.match(neitherErr, /provide at least one of min_lo or max_hi/);
+
+    await call(tools, uiCtx, 'egg_init', {
+      root_idea: 'v062_platform',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'policy_core', dom: 'FleetEnv', cod: 'PolicyOut' },
+      ],
+      slas: [
+        { metric: 'tests_passed', min_lo: 10 },
+        { metric: 'p95_latency_ms', max_hi: 25 },
+        { metric: 'accuracy', min_lo: 0.9, max_hi: 1.0 },
+      ],
+    });
+    assert.equal(formatSlaBound(10, 1000000000), '>= 10');
+    assert.equal(formatSlaBound(-1000000000, 25), '<= 25');
+    assert.equal(formatSlaBound(0.9, 1.0), '[0.9, 1]');
+
+    // /egg status after init shows live frontier snapshot
+    notifications.length = 0;
+    await commands.get('egg').handler('status', uiCtx);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].msg, /v062_platform/);
+
+    // 3. Conditional role-aware before_agent_start prompt injection + opt-out
+    const coordStart = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'BASE_PROMPT' }, uiCtx);
+    assert.ok(coordStart?.systemPrompt?.startsWith('BASE_PROMPT\n\n'));
+    assert.match(coordStart.systemPrompt, /Coordinator Invariants/);
+    assert.match(coordStart.systemPrompt, /egg_inspect\(\)/);
+    assert.match(coordStart.systemPrompt, /wait_for: "any"/);
+
+    for (const [agentName, expectedRole, expectedRe] of [
+      ['explorer', 'explorer', /Explorer Invariants/],
+      ['builder', 'builder', /Builder Invariants/],
+      ['critic', 'critic', /Critic Invariants/],
+      ['custom_helper', 'worker', /Worker Invariants/],
+    ]) {
+      process.env.SUBZERO_TASK_ID = `sz-${agentName}`;
+      process.env.SUBZERO_AGENT_NAME = agentName;
+      process.env.SUBZERO_PROJECT_ROOT = projectRoot;
+      assert.equal(detectEggRole(), expectedRole);
+      const childStart = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'CHILD' }, uiCtx);
+      assert.match(childStart?.systemPrompt || '', expectedRe, `expected ${expectedRole} invariants`);
+    }
+    clearSubzeroEnv();
+    assert.equal(detectEggRole(), 'coordinator');
+    assert.ok(buildRoleInvariants('coordinator').length < 900, 'role invariants must stay concise (~120-180 tokens)');
+
+    process.env.EGG_DISABLE_PROMPT_INJECT = '1';
+    const optOutStart = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'BASE' }, uiCtx);
+    delete process.env.EGG_DISABLE_PROMPT_INJECT;
+    assert.equal(optOutStart, undefined, 'EGG_DISABLE_PROMPT_INJECT=1 must suppress systemPrompt injection');
+
+    // 4. Plan workflow + staged contender for cap_branch & interface tests
+    await call(tools, uiCtx, 'egg_plan_workflow', {
+      plan_id: 'plan_062',
+      steps: [
+        { kind: 'best_of', choice: 'sched_arch', slot: 'best_sched', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+    await call(tools, uiCtx, 'egg_add_contender', {
+      choice: 'sched_arch',
+      approach_id: 'alpha',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'alpha_policy', dom: 'FleetEnv', cod: 'PolicyOut' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 10 }],
+    });
+    await call(tools, uiCtx, 'egg_add_contender', {
+      choice: 'sched_arch',
+      approach_id: 'beta',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'beta_policy', dom: 'FleetEnv', cod: 'PolicyOut' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 10 }],
+    });
+
+    // 5. egg_submit polish: default author='coordinator', files validation, spec_name mismatch warning, TOCTOU revision hint
+    const badFilesErr = await callExpectError(tools, uiCtx, 'egg_submit', {
+      id: 'bad_files_art',
+      implements: 'spec:mock_fleet',
+      files: 5,
+    });
+    assert.match(badFilesErr, /files must be an array of file path strings/);
+
+    // Submit a huge 7-file (>2,800 chars!) interface artifact WITHOUT author (defaults to 'coordinator') and mismatched spec_name
+    const hugeExports = Array.from({ length: 7 }, (_, idx) => ({
+      file: `services/fleet/mock_fleet/module_${idx}_controller.py`,
+      symbols: [
+        `MockFleetServer_${idx}`,
+        `ReplicaPool_${idx}`,
+        `StreamController_${idx}`,
+        `MetricsCollector_${idx}`,
+      ],
+      signature:
+        `class MockFleetServer_${idx}(host: str, port: int, replica_configs: list[ReplicaConfig], timeout_s: float = 20.0, keepalive_s: float = 0.4) -> AsyncContextManager[FleetHandle]`,
+    }));
+    const rawHugeBytes = JSON.stringify(hugeExports).length;
+    assert.ok(rawHugeBytes > 2000, `expected >2000B exports payload, got ${rawHugeBytes}`);
+
+    const submitHugeOut = await call(tools, uiCtx, 'egg_submit', {
+      id: 'mock_fleet_harness_r1',
+      kind: 'harness',
+      implements: 'spec:mock_fleet',
+      spec_name: 'mock_fleet_harness',
+      files: ['services/fleet/mock_fleet/module_0_controller.py'],
+      exports: hugeExports,
+    });
+    assert.match(submitHugeOut, /spec_name \("mock_fleet_harness"\) differs from implements spec \("mock_fleet"\)/);
+
+    const stateEvents = () =>
+      readFileSync(path.join(projectRoot, '.egg-memory', 'state.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+    const regHuge = stateEvents().find((e) => e.event === 'RegisterArtifact' && e.record?.id === 'mock_fleet_harness_r1');
+    assert.equal(regHuge?.record?.author, 'coordinator', 'egg_submit outside child must default author to coordinator');
+
+    // Duplicate-ID TOCTOU error returns actionable revision hint!
+    const dupErr = await callExpectError(tools, uiCtx, 'egg_submit', {
+      id: 'mock_fleet_harness_r1',
+      implements: 'spec:mock_fleet',
+    });
+    assert.match(dupErr, /Hint: artifact IDs are immutable — bump the revision \(e\.g\. 'mock_fleet_harness_r2'\)/);
+    assert.match(dupErr, /egg_observe\(action='supersede'/);
+
+    // Prove mock_fleet_harness_r1 (harness requires oracle_verified: true!) + second proven interface
+    await call(tools, uiCtx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'mock_fleet_harness_r1',
+      actor: 'critic',
+      oracle_verified: true,
+      oracle_evidence: 'oracle passes tests_passed=12, p95_latency_ms=8.5, accuracy=0.98',
+    });
+    await call(tools, uiCtx, 'egg_submit', {
+      id: 'alpha_policy_r1',
+      author: 'builder',
+      implements: 'spec:alpha_policy',
+      exports: [{ file: 'src/policy/alpha.py', symbols: ['select_replica', 'AlphaPolicy'], signature: 'select_replica(state) -> str' }],
+    });
+    await call(tools, uiCtx, 'egg_verify', { action: 'pass_both', art_id: 'alpha_policy_r1', actor: 'critic' });
+
+    // 6. [P1] egg_interfaces per-entry budgeting & broader matching (NEVER drops entry #1!)
+    const allIfaces = await call(tools, uiCtx, 'egg_interfaces');
+    assert.match(allIfaces, /\*\*mock_fleet_harness\*\* \(`mock_fleet_harness_r1`, proven\):/, 'huge >2000B entry #1 must NEVER be dropped');
+    assert.match(allIfaces, /\*\*alpha_policy\*\* \(`alpha_policy_r1`, proven\):/, 'entry #2 must also fit after per-entry cap on entry #1');
+    assert.ok(allIfaces.length <= 4500);
+
+    // Broader matching: by `implements` ("mock_fleet"), by `spec_name` ("mock_fleet_harness"), and by `art_id` prefix ("mock_fleet_harness_r")
+    const byImplements = await call(tools, uiCtx, 'egg_interfaces', { spec: 'mock_fleet' });
+    assert.match(byImplements, /mock_fleet_harness_r1/);
+    const byLeafPrefix = await call(tools, uiCtx, 'egg_interfaces', { spec: 'leaf:mock_fleet' });
+    assert.match(byLeafPrefix, /mock_fleet_harness_r1/);
+    const byArtPrefix = await call(tools, uiCtx, 'egg_interfaces', { spec: 'mock_fleet_harness_r' });
+    assert.match(byArtPrefix, /mock_fleet_harness_r1/);
+
+    // 7. egg_verify(reject) ignores target === art_id + auto-infers implements!
+    const longReject =
+      'Detailed critic audit failure: replica health check skips empty model group, causing 503 cascade under burst load and violating p95_latency_ms SLA by 4x.';
+    await call(tools, uiCtx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'alpha_policy_r1',
+      target: 'alpha_policy_r1',
+      feedback: longReject,
+    });
+    const rejEv = stateEvents().find((e) => e.event === 'RejectReview' && e.art_id === 'alpha_policy_r1');
+    assert.ok(rejEv, 'reject with target === art_id must auto-infer implements and emit RejectReview');
+    assert.deepEqual(rejEv.target, { SpecAtom: 'alpha_policy' });
+
+    // 8. egg_observe: auto-resolution from `term` and `scope="global"` + long `flag_flaw` unique non-clobbering spill!
+    const longFlaw1 =
+      'Flaw #1 on mock_fleet: non-stream decode branch double-sleeps and double-increments ttft_count, halving derived mean-TTFT telemetry under probe load.';
+    const longFlaw2 =
+      'Flaw #2 on mock_fleet: SSE keepalive loop leaks task handle when client resets TCP socket mid-prefill before first token arrives.';
+    const flawOut1 = await call(tools, uiCtx, 'egg_observe', {
+      action: 'flag_flaw',
+      term: 'spec:mock_fleet',
+      facet: 'non_stream',
+      reason: longFlaw1,
+    });
+    assert.match(flawOut1, /Resolved target artifact 'mock_fleet_harness_r1'/);
+    await call(tools, uiCtx, 'egg_observe', {
+      action: 'flag_flaw',
+      term: 'leaf:mock_fleet',
+      facet: 'sse_reset',
+      reason: longFlaw2,
+    });
+    const flawEvents = stateEvents().filter((e) => e.event === 'FlagFlaw' && e.art_id === 'mock_fleet_harness_r1');
+    assert.equal(flawEvents.length, 2);
+    assert.ok(flawEvents[0].reason.length <= 120, `flaw 1 reason exceeded 120 chars: ${flawEvents[0].reason.length}`);
+    assert.ok(flawEvents[1].reason.length <= 120, `flaw 2 reason exceeded 120 chars: ${flawEvents[1].reason.length}`);
+    const match1 = flawEvents[0].reason.match(/\[([^\]]+\.md)\]$/);
+    const match2 = flawEvents[1].reason.match(/\[([^\]]+\.md)\]$/);
+    assert.ok(match1 && match2 && match1[1] !== match2[1], 'second flag_flaw spill must use a unique filename without clobbering');
+    assert.match(readFileSync(path.join(projectRoot, match1[1]), 'utf8'), /double-sleeps/);
+    assert.match(readFileSync(path.join(projectRoot, match2[1]), 'utf8'), /leaks task handle/);
+
+    // record_evidence auto-resolve from scope='global' (omitting art_id & term)
+    const evGlobalOut = await call(tools, uiCtx, 'egg_observe', {
+      action: 'record_evidence',
+      claim: 'burst_timeout_ungameable',
+      scope: 'global',
+      polarity: 'supports',
+      tier: 3,
+    });
+    assert.match(evGlobalOut, /Bound evidence to artifact 'alpha_policy_r1'/);
+
+    // record_evidence auto-resolve from term
+    const evTermOut = await call(tools, uiCtx, 'egg_observe', {
+      action: 'record_evidence',
+      term: 'spec:mock_fleet',
+      claim: 'mock_fleet_determinism',
+      scope: 'harness',
+      polarity: 'supports',
+      tier: 2,
+    });
+    assert.match(evTermOut, /Bound evidence to artifact 'mock_fleet_harness_r1'/);
+
+    // record_evidence when NO artifacts exist -> helpful error!
+    const noArtRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-noart-'));
+    try {
+      const noArtCtx = { cwd: noArtRoot, hasUI: false };
+      mkdirSync(path.join(noArtRoot, '.egg-memory'), { recursive: true });
+      writeFileSync(path.join(noArtRoot, '.egg-memory', 'state.jsonl'), `${JSON.stringify({ event: 'Init', root_idea: 'empty_run' })}\n`, 'utf8');
+      const noArtErr = await callExpectError(tools, noArtCtx, 'egg_observe', {
+        action: 'record_evidence',
+        claim: 'nothing_here',
+        scope: 'global',
+      });
+      assert.match(noArtErr, /at least one artifact must exist/i);
+    } finally {
+      rmSync(noArtRoot, { recursive: true, force: true });
+    }
+
+    // 9. Record eval_perf & test egg_inspect across all sections!
+    await call(tools, uiCtx, 'egg_submit', {
+      id: 'alpha_integrated_r1',
+      author: 'builder',
+      implements: 'spec:sched_arch__alpha',
+    });
+    await call(tools, uiCtx, 'egg_verify', { action: 'pass_both', art_id: 'alpha_integrated_r1', actor: 'critic' });
+    await call(tools, uiCtx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'alpha_integrated_r1',
+      metric: 'tests_passed',
+      lo: 14,
+      hi: 14,
+      actor: 'critic',
+    });
+    await call(tools, uiCtx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'alpha_integrated_r1',
+      metric: 'p95_latency_ms',
+      lo: 40,
+      hi: 40,
+      actor: 'critic',
+    });
+
+    const inspectAll = await call(tools, uiCtx, 'egg_inspect');
+    assert.match(inspectAll, /## Rejections/);
+    assert.match(inspectAll, /503 cascade under burst load/, 'egg_inspect rejections must include spilled markdown content');
+    assert.match(inspectAll, /## SLAs & Eval Perf/);
+    assert.match(inspectAll, /`tests_passed` >= 10/);
+    assert.match(inspectAll, /`p95_latency_ms` <= 25/);
+    assert.match(inspectAll, /tests_passed=14 PASS/);
+    assert.match(inspectAll, /p95_latency_ms=40 FAIL/);
+    assert.match(inspectAll, /## Active Flaws/);
+    assert.match(inspectAll, /## Evidence & Harnesses/);
+    assert.match(inspectAll, /oracle_verified=true/);
+    assert.match(inspectAll, /burst_timeout_ungameable/);
+    assert.match(inspectAll, /## Artifacts/);
+    assert.ok(inspectAll.length <= 3500);
+
+    const inspectRejOnly = await call(tools, uiCtx, 'egg_inspect', {
+      section: 'rejections',
+      art_id: 'alpha_policy_r1',
+      max_chars: 1200,
+    });
+    assert.match(inspectRejOnly, /503 cascade under burst load/);
+    assert.ok(inspectRejOnly.length <= 1200);
+    assert.equal(formatInspectReport(emptyRoot), 'egg-mind not initialized in this workspace — call egg_init first.');
+
+    // 10. egg_close(cap_branch) handle aliasing: works via `refine:spec:<name>`, bare `<name>`, AND `contender:<choice>:<approach>` even AFTER `close_choice`!
+    await call(tools, uiCtx, 'egg_close', { action: 'close_choice', choice: 'sched_arch' });
+    const handlesAfterClose = JSON.parse(readFileSync(path.join(projectRoot, '.egg-memory', 'handles.json'), 'utf8'));
+    assert.equal(handlesAfterClose['contender:sched_arch:beta']?.closed, true);
+
+    // Cap closed contender via `contender:sched_arch:beta` -> targets exact RequireTerm goal!
+    await call(tools, uiCtx, 'egg_close', { action: 'cap_branch', target: 'contender:sched_arch:beta' });
+    const capEvents1 = stateEvents().filter((e) => e.event === 'CapBranch');
+    assert.ok(capEvents1.length >= 1);
+    assert.ok(capEvents1[capEvents1.length - 1].goal?.RequireTerm, 'cap_branch on closed contender must target RequireTerm goal');
+    assert.equal(capEvents1[capEvents1.length - 1].goal.RequireTerm.tag, 'sched_arch__beta');
+
+    // Cap via `refine:spec:sched_arch__alpha` and bare `sched_arch__alpha` -> resolves to contender's RequireTerm (NOT RefineTerm)!
+    await call(tools, uiCtx, 'egg_close', { action: 'cap_branch', target: 'refine:spec:sched_arch__alpha' });
+    let capEvents2 = stateEvents().filter((e) => e.event === 'CapBranch');
+    assert.ok(capEvents2[capEvents2.length - 1].goal?.RequireTerm, 'refine:spec:<contender> must resolve to RequireTerm');
+    assert.equal(capEvents2[capEvents2.length - 1].goal.RequireTerm.tag, 'sched_arch__alpha');
+
+    await call(tools, uiCtx, 'egg_close', { action: 'uncap_branch', target: 'sched_arch__alpha' });
+    const uncapEvents = stateEvents().filter((e) => e.event === 'UncapBranch');
+    assert.ok(uncapEvents[uncapEvents.length - 1].goal?.RequireTerm, 'bare contender spec must resolve to RequireTerm');
+
+    // 11. Turn-0 compaction card via `context` hook mid-loop + zero duplicates
+    sentMessages.length = 0;
+    await pi._handlers.get('session_compact')?.({ reason: 'overflow' }, busyCtx);
+    assert.equal(sentMessages.length, 0, 'mid-loop compaction must NOT use sendMessage(steer)');
+    const turn0 = await pi._handlers.get('context')?.({ messages: [{ role: 'user', content: 'next' }] }, busyCtx);
+    assert.equal(turn0?.messages?.length, 2);
+    assert.equal(turn0.messages[1].role, 'custom');
+    assert.equal(turn0.messages[1].customType, 'egg-memory:state-card');
+    assert.match(turn0.messages[1].content[0].text, /\[Egg Memory State Card \| reason=overflow/);
+    assert.equal(await pi._handlers.get('context')?.({ messages: [] }, busyCtx), undefined, 'no duplicate on Turn 1');
+    assert.equal((await pi._handlers.get('before_agent_start')?.({}, busyCtx))?.message, undefined, 'no duplicate on before_agent_start');
+
+    console.log('PASS [Suite 8]: v0.6.2 features (per-entry egg_interfaces + broad match, egg_inspect, egg_observe auto-resolve & unique spill, Turn-0 context card, cap_branch aliasing, one-sided SLAs, role-aware prompt injection, /egg command)');
+  } finally {
+    delete process.env.EGG_DISABLE_PROMPT_INJECT;
+    delete process.env.EGG_DISABLE_COMPACT_CARD;
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+    rmSync(emptyRoot, { recursive: true, force: true });
+  }
+}
+
 await testV4Compatibility();
 await testDivideAndConquer();
 await testValidationAndAndCombinator();
@@ -1788,4 +2189,5 @@ await testV51DogfoodRegressions();
 await testV6Upgrades();
 await testQFleetReplayHandlesZeroStarvation();
 await testV061Fixes();
+await testV062Features();
 console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');

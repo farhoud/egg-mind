@@ -1,0 +1,71 @@
+/**
+ * lib/prompts.mjs — Conditional role-aware invariant prompt blocks for `before_agent_start`.
+ *
+ * Kept intentionally short (~120-180 tokens) and 100% static/cache-stable so provider
+ * prompt caches stay warm across turns.
+ */
+
+import { trustedChildAgent, trustedChildTaskId } from './state.mjs';
+
+/**
+ * Detect the active egg-mind role from trusted subzero child environment variables.
+ * Returns `'coordinator'` in the parent session, or `'explorer' | 'builder' | 'critic' | 'worker'`
+ * inside a `subzero` child worker (`SUBZERO_TASK_ID` set).
+ */
+export function detectEggRole() {
+  if (!trustedChildTaskId()) return 'coordinator';
+  const agent = (trustedChildAgent() || '').toLowerCase();
+  if (agent.includes('explorer') || agent.startsWith('explore')) return 'explorer';
+  if (agent.includes('builder') || agent.includes('build') || agent.includes('coder')) return 'builder';
+  if (agent.includes('critic') || agent.includes('review') || agent.includes('audit') || agent.includes('verif')) {
+    return 'critic';
+  }
+  return 'worker';
+}
+
+const ROLE_INVARIANTS = Object.freeze({
+  coordinator: [
+    '## egg-mind Active (Coordinator Invariants)',
+    '- `.egg-memory` is active. Do NOT edit project source code directly — delegate exploration, implementation, and verification via `subagent` (`explorer`, `builder`, `critic`).',
+    '- Follow `egg_next_step()` frontier order; claim a handle with `egg_lease(assign)` before dispatching a worker and pass matching `meta.worker_id`.',
+    '- Use `egg_inspect()` and `egg_interfaces()` to read rejections, SLAs, flaws, evidence, and exports instead of scraping `.egg-memory/` with bash/python.',
+    '- With `subzero`, use `wait_for: "any"`, stable `key`s, and `base` for fresh-context worktree handoffs between builder and critic.',
+  ].join('\n'),
+
+  explorer: [
+    '## egg-mind Active (Explorer Invariants)',
+    '- Role: read-only research & architecture discovery; do NOT edit project source files or self-verify artifacts.',
+    '- Use `egg_inspect()` and `egg_interfaces()` read-only instead of scraping `.egg-memory/` with bash/python.',
+    '- Write a concise, evidence-backed report for your assigned `explore:<topic>` citing concrete files, interfaces, and constraints.',
+    '- Submit your report via `egg_submit(id=..., kind="report", explore_topic="<topic>", content_sha="<report_path>")`; never call `egg_verify` on your own artifact.',
+  ].join('\n'),
+
+  builder: [
+    '## egg-mind Active (Builder Invariants)',
+    '- Call `egg_interfaces()` first to reuse proven upstream exports and signatures instead of re-deriving them.',
+    '- Implement ONE focused leaf spec in your worktree and run unit tests until green.',
+    '- Register your artifact with `egg_submit(id=..., implements="spec:<leaf>", files=[...], exports=[{file, symbols, signature}])` — never call `egg_verify` (critic verifies independently).',
+    '- Artifact IDs are immutable: on revisions, bump the ID (`<id>_r2`) and link with `egg_observe(action="supersede", old_art="<prev>", new_art="<new>")`.',
+  ].join('\n'),
+
+  critic: [
+    '## egg-mind Active (Critic Invariants)',
+    '- Call `egg_interfaces()` and `egg_inspect()` first to inspect exported contracts, SLAs, prior rejections, and flaws instead of scraping `.egg-memory/`.',
+    '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone.',
+    '- On test/benchmark harnesses (`kind="harness"`), verify all active SLA bounds are simultaneously satisfiable and pass `oracle_verified: true` with `oracle_evidence`.',
+    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `reject`) or `egg_observe(action="flag_flaw")`.',
+  ].join('\n'),
+
+  worker: [
+    '## egg-mind Active (Worker Invariants)',
+    '- `.egg-memory` is active. Use `egg_interfaces()` and `egg_inspect()` read-only instead of scraping `.egg-memory/`.',
+    '- Stay within your assigned scope, submit immutable artifacts via `egg_submit(...)` (bump `<id>_r2` + `supersede` on revisions), and never self-verify with `egg_verify`.',
+  ].join('\n'),
+});
+
+/**
+ * Return a short, cache-stable (~120-180 tokens) role-specific invariant block.
+ */
+export function buildRoleInvariants(role) {
+  return ROLE_INVARIANTS[role] || ROLE_INVARIANTS.worker;
+}

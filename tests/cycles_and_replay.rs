@@ -25,6 +25,11 @@ const Q_FLEET_STATE_PATH: &str = concat!(
     "/tests/fixtures/q_fleet_235.jsonl"
 );
 
+const Q_FLEET_300_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/q_fleet_300.jsonl"
+);
+
 fn spec(name: &str) -> TermExpr {
     TermExpr::SpecAtom(name.to_string())
 }
@@ -984,4 +989,188 @@ fn replay_q_fleet_235_prefixes_zero_starvation_and_v6_diagnostics() {
         snap_aug_b_after.sig_mismatches.len(),
         snap_aug_b_after.session_hazards
     );
+}
+
+#[test]
+fn replay_q_fleet_300_prefixes_v62_fixes() {
+    use egg_mind::RootStatus;
+
+    let state_path = Path::new(Q_FLEET_300_PATH);
+    assert!(
+        state_path.exists(),
+        "portable fixture missing: {Q_FLEET_300_PATH}"
+    );
+
+    let raw = std::fs::read_to_string(state_path).expect("read q_fleet_300.jsonl");
+    let events: Vec<EggEvent> = raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(idx, l)| parse_egg_line(l.trim(), idx).expect("parse event"))
+        .collect();
+    assert_eq!(events.len(), 300, "expected 300 events in q_fleet_300.jsonl");
+
+    let mut galois_violations = 0usize;
+    let mut max_rendered_chars = 0usize;
+    let mut truncated_prefixes = 0usize;
+    let mut non_truncated_prefixes = 0usize;
+
+    let mut mem: Option<EggMind> = None;
+
+    for (idx0, ev) in events.iter().enumerate() {
+        let k = idx0 + 1;
+        match ev {
+            EggEvent::V4 {
+                inner: UnifiedEvent::Init { root_idea },
+            } => {
+                mem = Some(EggMind::new(root_idea.clone()));
+            }
+            other => {
+                mem.as_mut()
+                    .expect("Init must be first")
+                    .apply(other.clone())
+                    .unwrap_or_else(|e| panic!("apply failed at prefix k={k} (idx0={idx0}): {e}"));
+            }
+        }
+
+        // `tick()` enforces `$DONE != $DEAD` invariant on every single prefix!
+        let snap = mem
+            .as_ref()
+            .unwrap()
+            .tick()
+            .unwrap_or_else(|e| panic!("tick failed at prefix k={k} (idx0={idx0}): {e}"));
+        let (rendered, rendered_mask) = snap.render_compact(1500);
+        let char_len = rendered.chars().count();
+        if char_len > max_rendered_chars {
+            max_rendered_chars = char_len;
+        }
+        assert!(
+            char_len <= 1500 && rendered.len() <= 1500,
+            "prefix k={k} exceeded 1500 chars: chars={char_len}, bytes={}",
+            rendered.len()
+        );
+        assert!(
+            !rendered.contains("1000000000"),
+            "prefix k={k} leaked raw 1e9 SLA sentinel:\n{rendered}"
+        );
+
+        if rendered.ends_with("…(truncated)") {
+            truncated_prefixes += 1;
+        } else {
+            non_truncated_prefixes += 1;
+        }
+
+        if (rendered_mask & snap.session_hazards) != snap.session_hazards {
+            galois_violations += 1;
+        }
+
+        // idx0 == 266 (k=267): FlagFlaw(native_integrated_r1, facet="timeout_rate_pct")
+        if idx0 == 266 {
+            assert!(
+                !snap
+                    .perf_slas_achieved
+                    .iter()
+                    .any(|(m, _, _, a)| m == "timeout_rate_pct" && a == "native_integrated_r1"),
+                "idx0=266: native_integrated_r1 must lose timeout_rate_pct SLA pass after FlagFlaw: {:?}",
+                snap.perf_slas_achieved
+            );
+            assert!(
+                snap.perf_slas_achieved
+                    .iter()
+                    .any(|(m, _, _, a)| m == "routing_speedup" && a == "native_integrated_r1"),
+                "idx0=266: native_integrated_r1 must retain untainted routing_speedup SLA pass: {:?}",
+                snap.perf_slas_achieved
+            );
+            assert!(
+                !snap
+                    .perf_slas_achieved
+                    .iter()
+                    .any(|(_, _, _, a)| a == "mock_fleet_harness_r1"),
+                "idx0=266: stale mock_fleet_harness_r1 must not pollute perf_slas_achieved: {:?}",
+                snap.perf_slas_achieved
+            );
+        }
+
+        // idx0 == 271 (k=272): CapBranch(RefineTerm(fleet_arch__sidecar_admission_gateway))
+        // Previously collapsed $DONE == $DEAD and falsely flipped root_status to Done!
+        if idx0 == 271 {
+            assert_eq!(
+                snap.root_status,
+                RootStatus::Active,
+                "idx0=271: CapBranch on proven RefineTerm must NOT falsely mark root_status == Done"
+            );
+            assert!(
+                !snap.frontier.escalated,
+                "idx0=271: frontier.escalated must be false"
+            );
+            assert!(
+                snap.blocked_choices.contains("fleet_arch"),
+                "idx0=271: fleet_arch must be reported as blocked choice"
+            );
+            assert!(
+                rendered.contains("`contender:fleet_arch:sidecar_admission_gateway`"),
+                "idx0=271: expected contender handle for sidecar in:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("`contender:fleet_arch:native_router_plugin`"),
+                "idx0=271: expected contender handle for native in:\n{rendered}"
+            );
+        }
+
+        // idx0 == 299 (k=300): final state
+        if idx0 == 299 {
+            assert_eq!(snap.root_status, RootStatus::Active);
+            assert!(!snap.frontier.escalated);
+            assert!(
+                !snap
+                    .perf_slas_achieved
+                    .iter()
+                    .any(|(m, _, _, a)| m == "timeout_rate_pct" && a == "native_integrated_r1"),
+                "idx0=299: native_integrated_r1 must remain excluded from timeout_rate_pct SLA"
+            );
+            assert!(
+                !snap
+                    .perf_slas_achieved
+                    .iter()
+                    .any(|(_, _, _, a)| a == "mock_fleet_harness_r1" || a == "integrated_router_r1"),
+                "idx0=299: stale/retracted artifacts must not appear in perf_slas_achieved: {:?}",
+                snap.perf_slas_achieved
+            );
+            assert!(
+                rendered.contains("- merge_ok  : 10 clean pairs"),
+                "idx0=299: expected collapsed merge_ok in:\n{rendered}"
+            );
+            // Every Proven Interface line with exports should contain '[' before clipping
+            let iface_lines: Vec<&str> = rendered
+                .lines()
+                .skip_while(|l| *l != "## Proven Interfaces")
+                .skip(1)
+                .take_while(|l| l.starts_with("- `"))
+                .collect();
+            assert!(!iface_lines.is_empty(), "expected Proven Interfaces lines");
+            for line in &iface_lines {
+                assert!(
+                    line.contains('['),
+                    "Proven Interface line clipped before exports '[': {line}"
+                );
+            }
+        }
+    }
+
+    eprintln!(
+        "\n=== q_fleet_300 300-Prefix Replay Summary ===\n\
+         - Total prefixes tested       : {}\n\
+         - Galois soundness violations : {}\n\
+         - Max rendered char length    : {} (budget 1500)\n\
+         - Truncated prefixes          : {}\n\
+         - Non-truncated prefixes      : {}",
+        events.len(),
+        galois_violations,
+        max_rendered_chars,
+        truncated_prefixes,
+        non_truncated_prefixes
+    );
+
+    assert_eq!(galois_violations, 0, "Galois soundness violations must be 0");
+    assert!(max_rendered_chars <= 1500, "max rendered chars must be <= 1500");
 }

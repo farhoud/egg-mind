@@ -1,13 +1,15 @@
 /**
- * egg-mind Pi Extension (`egg-mind-pi` v0.6.1)
+ * egg-mind Pi Extension (`egg-mind-pi` v0.6.2)
  *
  * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
  *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`).
  *  - Divide-and-Conquer via `egg_decompose` + staged contenders (`shared_deps`, `stages`, `combinator`) + non-blocking leaf size advisories.
- *  - `egg_interfaces`: compact Proven Interface Map (`<= 1500` chars) backed by `.egg-memory/interfaces.json` + `RegisterInterface`.
+ *  - `egg_interfaces`: per-entry budgeted Proven Interface Map (`<= 4500` chars) backed by `.egg-memory/interfaces.json` + `RegisterInterface`.
+ *  - `egg_inspect`: read-only structured inspector for rejections (with spilled notes), SLAs/eval_perf, flaws, evidence, harnesses, and artifacts.
  *  - Pruned active-cycle `handles.json` (`_active_plan`, `SupersedePlan`, `CloseChoice`, `CapBranch`, proven leaves/explores) + non-starving `nextStepWithHandles`.
- *  - Zero-token post-compaction state card (`session_compact` + `before_agent_start`, hard-capped `<= 1500` chars).
- *  - Compact `egg_verify(reject)` feedback (`<= 120` chars with full spill to `report_path`) + Oracle Feasibility Gate on harness artifacts.
+ *  - True Turn-0 post-compaction state card (`session_compact` + `context` hook + `before_agent_start` fallback, hard-capped `<= 1500` chars).
+ *  - Conditional role-aware `before_agent_start` invariant prompt injection (strictly silent when uninitialized).
+ *  - Compact `egg_verify(reject)` & `egg_observe(flag_flaw)` feedback (`<= 120` chars with unique non-clobbering spill to `report_path`) + Oracle Feasibility Gate on harness artifacts.
  *  - Works both standalone (single Pi agent) and integrated with `subzero` v0.2+ (`subzero:turn-settled` event bus).
  */
 
@@ -46,6 +48,7 @@ import {
   registerHandle,
   registerHandles,
   resolveRoot,
+  resolveTargetArtifact,
   statePath,
   trustedChildAgent,
   trustedChildTaskId,
@@ -56,23 +59,30 @@ import {
   extractFrontierLeaves,
   fail,
   formatHandlesSection,
+  formatInspectReport,
   formatInterfacesSection,
+  formatSlaBound,
   nextStepWithHandles,
   ok,
   resolveEggBin,
   resolveLeaseGoal,
   runEgg,
 } from './lib/runner.mjs';
+import { buildRoleInvariants, detectEggRole } from './lib/prompts.mjs';
 
 export {
   buildChecksPred,
   buildCompactionStateCard,
   buildGoal,
   buildPred,
+  buildRoleInvariants,
   buildSizeAdvisory,
+  detectEggRole,
   extractFrontierLeaves,
   formatHandlesSection,
+  formatInspectReport,
   formatInterfacesSection,
+  formatSlaBound,
   nextStepWithHandles,
   normalizeTy,
   parseTermExpr,
@@ -83,6 +93,40 @@ export {
 };
 
 const SETTLE_CHANNEL = 'subzero:turn-settled';
+
+function spillFeedbackToDisk(root, { artId, rawText, fallbackText, heading, customReportPath, suffixTag = '' }) {
+  const raw = rawText === undefined || rawText === null ? fallbackText : String(rawText);
+  const norm = raw.replace(/\s+/g, ' ').trim() || fallbackText;
+  if (norm.length <= MAX_REJECT_FEEDBACK_CHARS) {
+    return norm;
+  }
+  const safeArtId = artId.replace(/[^A-Za-z0-9_.-]/g, '_');
+  const hasCustomReport = typeof customReportPath === 'string' && customReportPath.trim().length > 0;
+  let reportRef;
+  if (hasCustomReport) {
+    reportRef = customReportPath.trim();
+  } else {
+    const baseName = `${safeArtId}${suffixTag}`;
+    let candidate = `.egg-memory/rejections/${baseName}.md`;
+    let idx = 2;
+    while (existsSync(path.join(root, candidate))) {
+      candidate = `.egg-memory/rejections/${baseName}_${idx}.md`;
+      idx += 1;
+    }
+    reportRef = candidate;
+  }
+  const diskPath = path.isAbsolute(reportRef) ? reportRef : path.join(root, reportRef);
+  if (!(hasCustomReport && existsSync(diskPath))) {
+    mkdirSync(path.dirname(diskPath), { recursive: true });
+    writeFileSync(diskPath, `# ${heading}: ${artId}\n\n${raw}\n`, 'utf8');
+  }
+  const suffix = ` [${reportRef}]`;
+  const maxSummary = MAX_REJECT_FEEDBACK_CHARS - suffix.length;
+  if (maxSummary >= 10) {
+    return norm.slice(0, maxSummary - 1).trimEnd() + '…' + suffix;
+  }
+  return `${norm.slice(0, 16)}…${suffix}`.slice(0, MAX_REJECT_FEEDBACK_CHARS);
+}
 
 export default function registerEggMemory(pi) {
   let cwd = process.cwd();
@@ -99,12 +143,9 @@ export default function registerEggMemory(pi) {
       const root = resolveRoot(ctx, cwd);
       if (process.env.EGG_DISABLE_COMPACT_CARD === '1' || !hasState(root)) return;
       const reason = event?.reason || 'compact';
-      if (typeof pi.sendMessage === 'function') {
+      if (ctx?.isIdle?.() && typeof pi.sendMessage === 'function') {
         const card = await buildCompactionStateCard(root, reason);
         try {
-          const opts = ctx?.isIdle?.()
-            ? { triggerTurn: false }
-            : { triggerTurn: false, deliverAs: 'steer' };
           pi.sendMessage(
             {
               customType: 'egg-memory:state-card',
@@ -112,7 +153,7 @@ export default function registerEggMemory(pi) {
               display: false,
               details: { reason },
             },
-            opts
+            { triggerTurn: false }
           );
           pendingCompactCard = null;
           return;
@@ -121,13 +162,16 @@ export default function registerEggMemory(pi) {
           return;
         }
       }
+      // Mid-loop (!ctx?.isIdle?.()) or hosts without pi.sendMessage:
+      // Queue for true Turn-0 delivery via `context` hook (with `before_agent_start` fallback).
       pendingCompactCard = { reason };
     } catch {
       /* Never disrupt compaction if state card generation fails. */
     }
   });
 
-  pi.on?.('before_agent_start', async (_event, ctx) => {
+  // Turn-0 compaction state card delivery: runs right before the next LLM call in-flight.
+  pi.on?.('context', async (event, ctx) => {
     try {
       if (trustedChildTaskId()) return undefined;
       if (process.env.EGG_DISABLE_COMPACT_CARD === '1') {
@@ -140,14 +184,61 @@ export default function registerEggMemory(pi) {
       const root = resolveRoot(ctx, cwd);
       if (!hasState(root)) return undefined;
       const card = await buildCompactionStateCard(root, reason);
-      return {
-        message: {
-          customType: 'egg-memory:state-card',
-          content: card,
-          display: false,
-          details: { reason },
-        },
+      const cardMsg = {
+        role: 'custom',
+        customType: 'egg-memory:state-card',
+        content: [{ type: 'text', text: card }],
+        display: false,
+        details: { reason },
+        timestamp: Date.now(),
       };
+      return {
+        messages: [...(Array.isArray(event?.messages) ? event.messages : []), cardMsg],
+      };
+    } catch {
+      return undefined;
+    }
+  });
+
+  pi.on?.('before_agent_start', async (event, ctx) => {
+    try {
+      const root = resolveRoot(ctx, cwd);
+      const isChild = Boolean(trustedChildTaskId());
+      const stateExists = hasState(root);
+
+      // Strictly silent in non-egg-mind parent sessions (zero token overhead).
+      if (!stateExists && !isChild) {
+        pendingCompactCard = null;
+        return undefined;
+      }
+
+      const out = {};
+
+      if (process.env.EGG_DISABLE_PROMPT_INJECT !== '1') {
+        const role = detectEggRole();
+        const invariants = buildRoleInvariants(role);
+        const basePrompt = typeof event?.systemPrompt === 'string' ? event.systemPrompt : '';
+        out.systemPrompt = basePrompt ? `${basePrompt}\n\n${invariants}` : invariants;
+      }
+
+      // Fallback delivery of post-compaction state card if the host did not fire `context`.
+      if (!isChild) {
+        if (process.env.EGG_DISABLE_COMPACT_CARD === '1') {
+          pendingCompactCard = null;
+        } else if (pendingCompactCard && stateExists) {
+          const { reason } = pendingCompactCard;
+          pendingCompactCard = null;
+          const card = await buildCompactionStateCard(root, reason);
+          out.message = {
+            customType: 'egg-memory:state-card',
+            content: card,
+            display: false,
+            details: { reason },
+          };
+        }
+      }
+
+      return Object.keys(out).length > 0 ? out : undefined;
     } catch {
       return undefined;
     }
@@ -268,7 +359,8 @@ export default function registerEggMemory(pi) {
         },
         slas: {
           type: 'array',
-          description: 'Optional target metric bounds: [{metric, min_lo, max_hi}].',
+          description:
+            'Optional target metric bounds: [{metric, min_lo?, max_hi?}]. Provide at least one of min_lo or max_hi for one-sided or two-sided bounds.',
           items: {
             type: 'object',
             properties: {
@@ -276,7 +368,7 @@ export default function registerEggMemory(pi) {
               min_lo: { type: 'number' },
               max_hi: { type: 'number' },
             },
-            required: ['metric', 'min_lo', 'max_hi'],
+            required: ['metric'],
           },
         },
       },
@@ -315,8 +407,13 @@ export default function registerEggMemory(pi) {
           const sla = args.slas[i];
           const lbl = `egg_init.slas[${i}]`;
           const metric = validateMetricName(sla?.metric, lbl);
-          const minLo = Number(sla.min_lo);
-          const maxHi = Number(sla.max_hi);
+          const hasMin = sla?.min_lo !== undefined && sla?.min_lo !== null;
+          const hasMax = sla?.max_hi !== undefined && sla?.max_hi !== null;
+          if (!hasMin && !hasMax) {
+            throw new Error(`${lbl}: provide at least one of min_lo or max_hi`);
+          }
+          const minLo = hasMin ? Number(sla.min_lo) : -1000000000;
+          const maxHi = hasMax ? Number(sla.max_hi) : 1000000000;
           if (!Number.isFinite(minLo) || !Number.isFinite(maxHi)) {
             throw new Error(`${lbl}: min_lo and max_hi must be finite numbers`);
           }
@@ -886,8 +983,13 @@ export default function registerEggMemory(pi) {
             break;
           case 'set_sla': {
             const metric = validateMetricName(args.metric, 'set_sla');
-            const minLo = Number(args.min_lo);
-            const maxHi = Number(args.max_hi);
+            const hasMin = args.min_lo !== undefined && args.min_lo !== null;
+            const hasMax = args.max_hi !== undefined && args.max_hi !== null;
+            if (!hasMin && !hasMax) {
+              throw new Error('set_sla: provide at least one of min_lo or max_hi');
+            }
+            const minLo = hasMin ? Number(args.min_lo) : -1000000000;
+            const maxHi = hasMax ? Number(args.max_hi) : 1000000000;
             if (!Number.isFinite(minLo) || !Number.isFinite(maxHi)) {
               throw new Error('set_sla: min_lo and max_hi must be finite numbers');
             }
@@ -989,7 +1091,10 @@ export default function registerEggMemory(pi) {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Unique immutable artifact ID.' },
-        author: { type: 'string', description: 'Author/role (auto-overridden by SUBZERO_AGENT_NAME inside subzero children).' },
+        author: {
+          type: 'string',
+          description: 'Author/role (defaults to "coordinator" in parent session; auto-overridden by SUBZERO_AGENT_NAME inside subzero children).',
+        },
         content_sha: { type: 'string', description: 'File path, git SHA, or content hash (defaults to task:<SUBZERO_TASK_ID> in a child).' },
         kind: {
           type: 'string',
@@ -1010,6 +1115,10 @@ export default function registerEggMemory(pi) {
         topic: {
           type: 'string',
           description: 'Optional Explore topic name — atomically batches TagExploreArtifact so pass_critic auto-closes Explore(topic).',
+        },
+        explore_topic: {
+          type: 'string',
+          description: 'Alias for `topic` (Explore topic name).',
         },
         exports: {
           type: 'array',
@@ -1043,9 +1152,13 @@ export default function registerEggMemory(pi) {
             required: ['metric', 'lo', 'hi'],
           },
         },
-        brief_chars: { type: 'number', description: 'Optional worker brief length (non-blocking size advisory threshold: 4000).' },
-        files: { description: 'Optional file count (number) or list of file paths (non-blocking size advisory threshold: 4).' },
-        loc_estimate: { type: 'number', description: 'Optional LOC estimate (non-blocking size advisory threshold: 400).' },
+        brief_chars: { type: 'number', description: 'Optional worker brief length metadata.' },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional array of file path strings created or modified (e.g. ["src/foo.py"]).',
+        },
+        loc_estimate: { type: 'number', description: 'Optional LOC estimate metadata.' },
       },
       required: ['id'],
     },
@@ -1054,10 +1167,19 @@ export default function registerEggMemory(pi) {
         const root = resolveRoot(ctx, cwd);
         const childAgent = trustedChildAgent();
         const childTask = trustedChildTaskId();
-        const author = childAgent || args.author;
-        if (!author) throw new Error('author is required outside a subzero child');
+        const author =
+          childAgent ||
+          (typeof args.author === 'string' && args.author.trim() ? args.author.trim() : 'coordinator');
         const contentSha = args.content_sha || (childTask ? `task:${childTask}` : 'unspecified');
         const id = reqStr(args, 'id', 'egg_submit');
+        if (args.files !== undefined && args.files !== null) {
+          if (
+            !Array.isArray(args.files) ||
+            args.files.some((f) => typeof f !== 'string' || !f.trim())
+          ) {
+            throw new Error('files must be an array of file path strings (e.g. ["src/foo.py"])');
+          }
+        }
         let resolvedImplements = null;
         if (args.implements !== undefined && args.implements !== null) {
           const rawImpl = String(args.implements).trim();
@@ -1081,9 +1203,13 @@ export default function registerEggMemory(pi) {
         }
         let dom = typeof args.dom === 'string' && args.dom.trim() ? parseTy(args.dom) : null;
         let cod = typeof args.cod === 'string' && args.cod.trim() ? parseTy(args.cod) : null;
-        if (typeof resolvedImplements?.SpecAtom === 'string') {
+        const implementsLeaf =
+          typeof resolvedImplements?.SpecAtom === 'string'
+            ? stripSpecPrefix(resolvedImplements.SpecAtom, 'egg_submit.implements')
+            : undefined;
+        if (implementsLeaf) {
           const definedSpecs = readDefinedSpecs(root);
-          const specSig = definedSpecs.get(resolvedImplements.SpecAtom);
+          const specSig = definedSpecs.get(implementsLeaf);
           if (specSig) {
             if (!dom) dom = parseTy(specSig.dom);
             if (!cod) cod = parseTy(specSig.cod);
@@ -1106,17 +1232,22 @@ export default function registerEggMemory(pi) {
 
         const batch = [{ event: 'RegisterArtifact', record }];
 
-        const topic = typeof args.topic === 'string' && args.topic.trim() ? args.topic.trim() : undefined;
+        const rawTopic =
+          typeof args.topic === 'string' && args.topic.trim()
+            ? args.topic
+            : typeof args.explore_topic === 'string' && args.explore_topic.trim()
+              ? args.explore_topic
+              : undefined;
+        const topic = rawTopic ? rawTopic.trim() : undefined;
         if (topic) {
           batch.push({ event: 'TagExploreArtifact', art_id: id, topic });
         }
 
-        const specNameForInterfaces =
+        const explicitSpecName =
           typeof args.spec_name === 'string' && args.spec_name.trim()
             ? stripSpecPrefix(args.spec_name, 'egg_submit.spec_name')
-            : typeof resolvedImplements?.SpecAtom === 'string'
-              ? resolvedImplements.SpecAtom
-              : id;
+            : undefined;
+        const specNameForInterfaces = explicitSpecName || implementsLeaf || id;
 
         const normalizedExports = [];
         if (Array.isArray(args.exports) && args.exports.length > 0) {
@@ -1145,10 +1276,23 @@ export default function registerEggMemory(pi) {
           }
         }
 
-        if (batch.length === 1) {
-          await runEgg(root, ['append', JSON.stringify(batch[0])]);
-        } else {
-          await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+        try {
+          if (batch.length === 1) {
+            await runEgg(root, ['append', JSON.stringify(batch[0])]);
+          } else {
+            await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+          }
+        } catch (runErr) {
+          const msg = runErr?.message ?? String(runErr);
+          if (/toctou|duplicate|already\s+(?:exists|registered)/i.test(msg)) {
+            const nextId = /_r(\d+)$/.test(id)
+              ? id.replace(/_r(\d+)$/, (_, n) => `_r${Number(n) + 1}`)
+              : `${id}_r2`;
+            throw new Error(
+              `${msg}\nHint: artifact IDs are immutable — bump the revision (e.g. '${nextId}') and link it with egg_observe(action='supersede', old_art_id='${id}', new_art_id='${nextId}').`
+            );
+          }
+          throw runErr;
         }
 
         if (args.kind === 'harness') {
@@ -1167,6 +1311,7 @@ export default function registerEggMemory(pi) {
           interfaces[id] = {
             art_id: id,
             spec_name: specNameForInterfaces,
+            implements: implementsLeaf ?? null,
             author,
             proven: false,
             entries: normalizedExports,
@@ -1181,15 +1326,11 @@ export default function registerEggMemory(pi) {
             `⚠️ Registered \`${id}\` with implements=null while leaves/integrate are open. If this implements a leaf or contender integration, re-submit or register with implements: "spec:<name>" so RequireTerm/RefineTerm can advance.`
           );
         }
-        const advisory = buildSizeAdvisory([
-          {
-            label: id,
-            brief_chars: args.brief_chars,
-            files: args.files,
-            loc_estimate: args.loc_estimate,
-          },
-        ]);
-        if (advisory) banners.push(advisory);
+        if (explicitSpecName && implementsLeaf && explicitSpecName !== implementsLeaf) {
+          banners.push(
+            `⚠️ Note: spec_name ("${explicitSpecName}") differs from implements spec ("${implementsLeaf}"); indexed under both for egg_interfaces.`
+          );
+        }
         return ok(banners.length ? `${banners.join('\n')}\n\n${snap}` : snap);
       } catch (err) {
         return fail(err);
@@ -1350,13 +1491,11 @@ export default function registerEggMemory(pi) {
             harness_art: harness,
           };
         } else if (args.action === 'reject') {
-          const rawFeedback =
-            args.feedback === undefined || args.feedback === null ? 'needs revision' : String(args.feedback);
-          const norm = rawFeedback.replace(/\s+/g, ' ').trim() || 'needs revision';
-
           // Validate & resolve target BEFORE writing any spill file!
-          const hasTargetArg = typeof args.target === 'string' && args.target.trim().length > 0;
-          const rawTarget = hasTargetArg ? args.target.trim() : '';
+          // If caller passed target === artId (a bare artifact ID), auto-ignore target and infer goal from artId.
+          const rawTargetRaw = typeof args.target === 'string' ? args.target.trim() : '';
+          const hasTargetArg = rawTargetRaw.length > 0 && rawTargetRaw !== artId;
+          const rawTarget = hasTargetArg ? rawTargetRaw : '';
           let rejectMode; // 'reject_review' | 'flag_flaw'
           let targetTerm = null;
 
@@ -1406,26 +1545,13 @@ export default function registerEggMemory(pi) {
             }
           }
 
-          let compactFeedback = norm;
-          if (norm.length > MAX_REJECT_FEEDBACK_CHARS) {
-            const safeArtId = artId.replace(/[^A-Za-z0-9_.-]/g, '_');
-            const hasCustomReport = typeof args.report_path === 'string' && args.report_path.trim().length > 0;
-            const reportRef = hasCustomReport
-              ? args.report_path.trim()
-              : `.egg-memory/rejections/${safeArtId}.md`;
-            const diskPath = path.isAbsolute(reportRef) ? reportRef : path.join(root, reportRef);
-            if (!(hasCustomReport && existsSync(diskPath))) {
-              mkdirSync(path.dirname(diskPath), { recursive: true });
-              writeFileSync(diskPath, `# Rejection: ${artId}\n\n${rawFeedback}\n`, 'utf8');
-            }
-            const suffix = ` [${reportRef}]`;
-            const maxSummary = MAX_REJECT_FEEDBACK_CHARS - suffix.length;
-            if (maxSummary >= 10) {
-              compactFeedback = norm.slice(0, maxSummary - 1).trimEnd() + '…' + suffix;
-            } else {
-              compactFeedback = `${norm.slice(0, 16)}…${suffix}`.slice(0, MAX_REJECT_FEEDBACK_CHARS);
-            }
-          }
+          const compactFeedback = spillFeedbackToDisk(root, {
+            artId,
+            rawText: args.feedback,
+            fallbackText: 'needs revision',
+            heading: 'Rejection',
+            customReportPath: args.report_path,
+          });
 
           if (rejectMode === 'flag_flaw') {
             ev = {
@@ -1502,12 +1628,18 @@ export default function registerEggMemory(pi) {
         scope: { type: 'string' },
         polarity: { type: 'string', enum: ['supports', 'refutes'] },
         tier: { type: 'number', description: '1=Exploratory, 2=Verified, 3=Replicated' },
-        art_id: { type: 'string' },
+        art_id: {
+          type: 'string',
+          description: 'Artifact ID (optional for flag_flaw / record_evidence when `term` is given, or for global record_evidence).',
+        },
         old_art: { type: 'string' },
         new_art: { type: 'string' },
+        old_art_id: { type: 'string', description: 'Alias for old_art (supersede).' },
+        new_art_id: { type: 'string', description: 'Alias for new_art (supersede).' },
         breaking: { type: 'boolean' },
         facet: { type: 'string', description: 'Facet name or "*" (default "*").' },
-        reason: { type: 'string' },
+        reason: { type: 'string', description: 'Flaw or retract reason (for flag_flaw, auto-spilled to .egg-memory/rejections/ if >120 chars).' },
+        report_path: { type: 'string', description: 'Optional spill path for long (>120 char) flag_flaw reason.' },
       },
       required: ['action'],
     },
@@ -1515,6 +1647,7 @@ export default function registerEggMemory(pi) {
       try {
         const root = resolveRoot(ctx, cwd);
         let ev;
+        const notes = [];
         switch (args.action) {
           case 'observe_ext':
             ev = {
@@ -1531,23 +1664,68 @@ export default function registerEggMemory(pi) {
           case 'drop_commute':
             ev = { event: 'DropCommute', a: parseTermExpr(args.term_a), b: parseTermExpr(args.term_b) };
             break;
-          case 'record_evidence':
+          case 'record_evidence': {
+            const claim = reqStr(args, 'claim', 'record_evidence');
+            const scope = args.scope || 'global';
+            const hasTerm = typeof args.term === 'string' && args.term.trim().length > 0;
+            const resolved = resolveTargetArtifact(root, {
+              artId: args.art_id,
+              term: args.term,
+              allowGlobalFallback: !hasTerm || scope === 'global',
+              action: 'record_evidence',
+            });
+            if (resolved.autoResolved) {
+              notes.push(`Bound evidence to artifact '${resolved.artId}'`);
+            }
             ev = {
               event: 'RecordEvidence',
               ev_id: args.ev_id || `ev_${Date.now()}`,
-              hyp: { claim: reqStr(args, 'claim', 'record_evidence'), scope: args.scope || 'global' },
+              hyp: { claim, scope },
               polarity: args.polarity === 'refutes' ? 'Refutes' : 'Supports',
               tier: Number(args.tier ?? 2),
-              art_id: reqStr(args, 'art_id', 'record_evidence'),
+              art_id: resolved.artId,
               facet: args.facet || '*',
             };
             break;
-          case 'flag_flaw':
-            ev = { event: 'FlagFlaw', art_id: reqStr(args, 'art_id', 'flag_flaw'), facet: args.facet || '*', reason: args.reason || 'flawed' };
+          }
+          case 'flag_flaw': {
+            const resolved = resolveTargetArtifact(root, {
+              artId: args.art_id,
+              term: args.term,
+              allowGlobalFallback: false,
+              action: 'flag_flaw',
+            });
+            if (resolved.autoResolved) {
+              notes.push(`Resolved target artifact '${resolved.artId}'`);
+            }
+            const compactReason = spillFeedbackToDisk(root, {
+              artId: resolved.artId,
+              rawText: args.reason,
+              fallbackText: 'flawed',
+              heading: 'Flaw',
+              customReportPath: args.report_path,
+              suffixTag: '_flaw',
+            });
+            ev = {
+              event: 'FlagFlaw',
+              art_id: resolved.artId,
+              facet: args.facet || '*',
+              reason: compactReason,
+            };
             break;
-          case 'supersede':
-            ev = { event: 'SupersedeArtifact', old_art: reqStr(args, 'old_art', 'supersede'), new_art: reqStr(args, 'new_art', 'supersede'), breaking: Boolean(args.breaking) };
+          }
+          case 'supersede': {
+            const oldArt =
+              typeof args.old_art === 'string' && args.old_art.trim()
+                ? args.old_art.trim()
+                : reqStr(args, 'old_art_id', 'supersede');
+            const newArt =
+              typeof args.new_art === 'string' && args.new_art.trim()
+                ? args.new_art.trim()
+                : reqStr(args, 'new_art_id', 'supersede');
+            ev = { event: 'SupersedeArtifact', old_art: oldArt, new_art: newArt, breaking: Boolean(args.breaking) };
             break;
+          }
           case 'retract': {
             const artId = reqStr(args, 'art_id', 'retract');
             ev = {
@@ -1631,7 +1809,8 @@ export default function registerEggMemory(pi) {
             writeJsonFile(interfacesPath(root), interfaces);
           }
         }
-        return ok(await nextStepWithHandles(root));
+        const snap = await nextStepWithHandles(root);
+        return ok(notes.length ? `${notes.join('\n')}\n\n${snap}` : snap);
       } catch (err) {
         return fail(err);
       }
@@ -1754,6 +1933,9 @@ export default function registerEggMemory(pi) {
     async execute(_id, _args, _signal, _update, ctx) {
       try {
         const root = resolveRoot(ctx, cwd);
+        if (!hasState(root)) {
+          return ok('egg-mind is not initialized in this workspace — call egg_init first.');
+        }
         return ok(await nextStepWithHandles(root));
       } catch (err) {
         return fail(err);
@@ -1951,33 +2133,39 @@ export default function registerEggMemory(pi) {
     },
   });
 
-  // 12. Query Proven Interface Map (<= 1500 chars)
+  // 12. Query Proven Interface Map (<= 4500 chars with per-entry budgeting)
   pi.registerTool({
     name: 'egg_interfaces',
     label: 'Query Proven Interfaces',
     description:
-      'Return compact Proven Interface Map cards (<= 1500 chars) of verified exported files, symbols, and signatures registered via egg_submit({exports}). Optionally filter by spec or include unproven drafts.',
+      'Return per-entry budgeted Proven Interface Map cards (<= 4500 chars) of verified exported files, symbols, and signatures registered via egg_submit({exports}). Matches by spec_name, implements spec, or art_id prefix.',
     parameters: {
       type: 'object',
       properties: {
         spec: {
           type: 'string',
-          description: 'Optional spec name filter (accepts "foo" or "spec:foo").',
+          description: 'Optional spec name or art_id prefix filter (accepts "foo", "spec:foo", or "leaf:foo").',
         },
         include_unproven: {
           type: 'boolean',
           description: 'Include unproven draft interfaces alongside proven ones (default: false).',
+        },
+        max_chars: {
+          type: 'number',
+          description: 'Optional total character budget (default: 4500).',
         },
       },
     },
     async execute(_id, args, _signal, _update, ctx) {
       try {
         const root = resolveRoot(ctx, cwd);
+        const rawMax = Number(args?.max_chars);
+        const maxChars = Number.isFinite(rawMax) && rawMax >= 200 ? Math.min(12000, Math.floor(rawMax)) : 4500;
         return ok(
           formatInterfacesSection(root, {
             spec: args?.spec,
             includeUnproven: Boolean(args?.include_unproven),
-            maxChars: 1500,
+            maxChars,
           })
         );
       } catch (err) {
@@ -1986,16 +2174,80 @@ export default function registerEggMemory(pi) {
     },
   });
 
-  // Slash command `/egg` for zero-token user inspection & reset
+  // 13. Read-only structured memory inspector (eliminates scraping .egg-memory/ via bash/python)
+  pi.registerTool({
+    name: 'egg_inspect',
+    label: 'Inspect Egglog Memory',
+    description:
+      'Read-only structured inspection of .egg-memory/state.jsonl, rejections/*.md, and harnesses.json: rejections with spilled feedback, SLA & eval_perf ledger, active flaws, evidence + harness oracle status, and artifact registry. Prefer this over reading .egg-memory/ via bash or python.',
+    parameters: {
+      type: 'object',
+      properties: {
+        section: {
+          type: 'string',
+          enum: ['all', 'rejections', 'slas', 'flaws', 'evidence', 'artifacts'],
+          description: 'Section to inspect (default: "all").',
+        },
+        art_id: {
+          type: 'string',
+          description: 'Optional artifact ID filter.',
+        },
+        spec: {
+          type: 'string',
+          description: 'Optional spec name filter (accepts "foo", "spec:foo", or "leaf:foo").',
+        },
+        max_chars: {
+          type: 'number',
+          description: 'Optional integer character budget (default: 3500, clamped 400..12000).',
+        },
+      },
+    },
+    async execute(_id, args, _signal, _update, ctx) {
+      try {
+        const root = resolveRoot(ctx, cwd);
+        return ok(
+          formatInspectReport(root, {
+            section: args?.section,
+            artId: args?.art_id,
+            spec: args?.spec,
+            maxChars: args?.max_chars,
+          })
+        );
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  });
+
+  // Slash command `/egg` for zero-token user inspection, help, init, & reset
   pi.registerCommand?.('egg', {
-    description: 'Inspect or initialize egg-mind memory: /egg [status | init <idea> | reset]',
+    description: 'Inspect or manage egg-mind memory: /egg [status | help | init <idea> | reset]',
     async handler(rawArgs, ctx) {
       const root = resolveRoot(ctx, cwd);
       const parts = (rawArgs || '').trim().split(/\s+/).filter(Boolean);
-      const sub = parts[0] || 'status';
-      const notify = (msg) => (ctx?.hasUI ? ctx.ui.notify(msg) : console.log(msg));
+      const sub = (parts[0] || 'status').toLowerCase();
+      const notify = (msg, level = 'info') => {
+        if (ctx?.hasUI && typeof ctx?.ui?.notify === 'function') {
+          ctx.ui.notify(msg, level);
+        } else {
+          console.log(msg);
+        }
+      };
       try {
-        if (sub === 'init') {
+        if (sub === 'help' || sub === '-h' || sub === '--help') {
+          notify(
+            [
+              'egg-mind slash command & tools:',
+              '  /egg [status]        Show current egg-mind frontier & lease handles',
+              '  /egg help            Show this usage summary',
+              '  /egg init <idea>     Initialize fresh .egg-memory/state.jsonl',
+              '  /egg reset           Remove .egg-memory/state.jsonl and sidecars',
+              'Tools: egg_init, egg_plan_workflow, egg_add_contender, egg_decompose, egg_lease,',
+              '       egg_submit, egg_verify, egg_observe, egg_close, egg_next_step, egg_interfaces, egg_inspect',
+              'Skill: /skill:egg-mind-coordinator',
+            ].join('\n')
+          );
+        } else if (sub === 'init') {
           const idea = parts[1] || 'project_goal';
           clearSidecars(root);
           await runEgg(root, ['init', idea]);
@@ -2006,10 +2258,15 @@ export default function registerEggMemory(pi) {
           clearSidecars(root);
           notify('egg-mind cleared (.egg-memory/state.jsonl removed)');
         } else {
-          notify(await nextStepWithHandles(root));
+          if (!hasState(root)) {
+            notify('egg-mind not initialized — call egg_init or load /skill:egg-mind-coordinator.');
+            return;
+          }
+          const snap = await nextStepWithHandles(root, 1500);
+          notify(snap);
         }
       } catch (err) {
-        notify(`egg-memory error: ${err?.message ?? String(err)}`);
+        notify(`egg-memory error: ${err?.message ?? String(err)}`, 'error');
       }
     },
   });
