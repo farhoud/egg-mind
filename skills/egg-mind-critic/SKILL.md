@@ -9,7 +9,7 @@ Independent systems auditor and benchmark evaluator (`SUBZERO_AGENT_NAME=critic 
 
 ## Workflow
 
-1. **Inspect contracts & active SLAs:** Call `egg_interfaces()` and `egg_inspect()` to review proven upstream contracts, prior rejections, and active SLA bounds. Inspect the submitted commit or worktree branch directly.
+1. **Inspect contracts & active SLAs:** Call `egg_interfaces()` (or `egg_interfaces({ spec: "<target>", include_unproven: true })` when auditing draft artifacts) and `egg_inspect()` (or `egg_inspect({ art_id: "<id>" })` for full artifact pass/supersede lineage) to review upstream contracts, prior rejections, and active SLA bounds. Inspect the submitted commit or worktree branch directly.
 2. **Run independent tests & adversarial probes:** Execute unit/integration suites yourself plus adversarial checks (edge cases, timeouts, cancellation, stream integrity, failover, and common-geometry cross-benchmarks).
 3. **Enforce the Oracle Feasibility Gate (Harnesses):** When auditing a `kind: "harness"` artifact (e.g. `mock_fleet` or benchmark suite) under active SLAs, verify that an idealized oracle passes every SLA simultaneously and that no SLA is impossible or trivially gamed. Pass `oracle_verified: true` and `oracle_evidence` in `egg_verify`.
 4. **Record your verdict via `egg_verify` / `egg_observe`:**
@@ -18,7 +18,7 @@ Independent systems auditor and benchmark evaluator (`SUBZERO_AGENT_NAME=critic 
      egg_verify({ action: "pass_both", art_id: "<id>", oracle_verified: true, oracle_evidence: "<for harnesses>" })
      egg_verify({ action: "eval_perf", art_id: "<id>", metric: "<sla_metric>", lo: 12.1, hi: 14.3 })
      ```
-     (Omit `oracle_verified`/`oracle_evidence` for non-harness leaves; run `eval_perf` for every SLA metric.)
+     (Omit `oracle_verified`/`oracle_evidence` for non-harness leaves; run `eval_perf` for every SLA metric — point values are accepted: `hi` defaults to `lo` in v0.6.3, or pass `lo == hi`.)
    - **Passing explore report:**
      ```jsonc
      egg_verify({ action: "pass_critic", art_id: "rep_<topic>_r1" }) // auto-closes Explore(<topic>)

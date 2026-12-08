@@ -9,6 +9,20 @@ export const MAX_LEAF_LOC = 400;
 export const MAX_REJECT_FEEDBACK_CHARS = 120;
 
 export const METRIC_IDENT_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const INVALID_ART_ID_RE = /[\x00-\x1f\x7f\s<>]/;
+
+export function validateArtId(val, fieldName = 'art_id') {
+  if (typeof val !== 'string' || val.length === 0) {
+    throw new Error(`Invalid ${fieldName}: must be a non-empty artifact ID string`);
+  }
+  if (INVALID_ART_ID_RE.test(val)) {
+    const preview = JSON.stringify(val.slice(0, 60));
+    throw new Error(
+      `Invalid ${fieldName} ${preview}: artifact IDs must not contain whitespace, control characters, '<', or '>' (check for malformed tool arguments)`
+    );
+  }
+  return val;
+}
 
 export function reqStr(obj, field, ctxLabel) {
   const v = obj?.[field];
@@ -130,28 +144,52 @@ export function parseTermExpr(input) {
 
 export function buildPred(p) {
   if (!p || typeof p !== 'object') {
-    throw new Error('pred must be {ge:{metric,value}}, {lt:{metric,value}}, or {and:[p1,p2]}');
+    throw new Error('pred must be {ge:{metric,value}}, {le:{metric,value}}, {lt:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}');
   }
-  if (p.ge) return { Ge: [validateMetricName(p.ge.metric, 'pred.ge'), Number(p.ge.value)] };
-  if (p.lt) return { Lt: [validateMetricName(p.lt.metric, 'pred.lt'), Number(p.lt.value)] };
+  if (p.ge) {
+    const val = Number(p.ge.value);
+    if (!Number.isFinite(val)) throw new Error('pred.ge: value must be a finite number');
+    return { Ge: [validateMetricName(p.ge.metric, 'pred.ge'), val] };
+  }
+  if (p.le) {
+    const val = Number(p.le.value);
+    if (!Number.isFinite(val)) throw new Error('pred.le: value must be a finite number');
+    return { Le: [validateMetricName(p.le.metric, 'pred.le'), val] };
+  }
+  if (p.lt) {
+    const val = Number(p.lt.value);
+    if (!Number.isFinite(val)) throw new Error('pred.lt: value must be a finite number');
+    return { Lt: [validateMetricName(p.lt.metric, 'pred.lt'), val] };
+  }
   if (p.and) return { And: [buildPred(p.and[0]), buildPred(p.and[1])] };
-  throw new Error('pred must have {ge:{metric,value}}, {lt:{metric,value}}, or {and:[p1,p2]}');
+  if (typeof p.op === 'string' || typeof p.metric === 'string') {
+    const m = validateMetricName(p.metric, 'pred');
+    const op = String(p.op || 'ge').trim().toLowerCase();
+    const val = Number(p.value);
+    if (!Number.isFinite(val)) throw new Error('pred: value must be a finite number');
+    if (op === 'ge' || op === '>=' || op === 'gte') return { Ge: [m, val] };
+    if (op === 'le' || op === '<=' || op === 'lte') return { Le: [m, val] };
+    if (op === 'lt' || op === '<') return { Lt: [m, val] };
+    throw new Error(`pred: op must be "ge", "le", or "lt", got "${p.op}"`);
+  }
+  throw new Error('pred must have {ge:{metric,value}}, {le:{metric,value}}, {lt:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}');
 }
 
 export function buildChecksPred(checks, ctxLabel) {
   if (!Array.isArray(checks) || checks.length === 0) {
-    throw new Error(`${ctxLabel}: sla_checks must be a non-empty array of {metric, op: "ge"|"lt", value}`);
+    throw new Error(`${ctxLabel}: sla_checks must be a non-empty array of {metric, op: "ge"|"le"|"lt", value}`);
   }
   const built = checks.map((c, idx) => {
     const m = validateMetricName(c?.metric, `${ctxLabel}.sla_checks[${idx}]`);
-    const op = (c.op || 'ge').toLowerCase();
-    const val = Number(c.value);
+    const op = String(c?.op || 'ge').trim().toLowerCase();
+    const val = Number(c?.value);
     if (!Number.isFinite(val)) {
       throw new Error(`${ctxLabel}.sla_checks[${idx}]: value must be a finite number`);
     }
-    if (op === 'ge' || op === '>=') return { Ge: [m, val] };
+    if (op === 'ge' || op === '>=' || op === 'gte') return { Ge: [m, val] };
+    if (op === 'le' || op === '<=' || op === 'lte') return { Le: [m, val] };
     if (op === 'lt' || op === '<') return { Lt: [m, val] };
-    throw new Error(`${ctxLabel}.sla_checks[${idx}]: op must be "ge" or "lt", got "${c.op}"`);
+    throw new Error(`${ctxLabel}.sla_checks[${idx}]: op must be "ge", "le", or "lt", got "${c.op}"`);
   });
   return built.reduce((acc, p) => ({ And: [acc, p] }));
 }

@@ -614,20 +614,20 @@ impl EggSnapshot {
             }
         }
         if !self.active_leases.is_empty() {
-            if self.active_leases.len() > 6 {
-                let shown: Vec<String> = self
-                    .active_leases
-                    .iter()
-                    .take(6)
-                    .map(|(w, g)| format!("{w:?}: {}", trunc_oneline(g, 40)))
-                    .collect();
-                let extra = self.active_leases.len() - 6;
+            let shown: Vec<String> = self
+                .active_leases
+                .iter()
+                .take(4)
+                .map(|(w, g)| format!("{w:?}: {:?}", trunc_oneline(g, 48)))
+                .collect();
+            let extra = self.active_leases.len().saturating_sub(4);
+            if extra > 0 {
                 frontier_body.push_str(&format!(
                     "- leases    : {{{}, (+{extra} more)}}\n",
                     shown.join(", ")
                 ));
             } else {
-                frontier_body.push_str(&format!("- leases    : {:?}\n", self.active_leases));
+                frontier_body.push_str(&format!("- leases    : {{{}}}\n", shown.join(", ")));
             }
         }
         if !self.orphaned_workers.is_empty() {
@@ -685,22 +685,51 @@ impl EggSnapshot {
                 out.push_str(&format!("- {line}\n"));
             }
             if !self.perf_slas_achieved.is_empty() {
-                let items: Vec<String> = self
-                    .perf_slas_achieved
-                    .iter()
-                    .map(|(m, lo, hi, a)| format!("`{m}` {} by `{a}`", format_sla_bound(*lo, *hi)))
+                let norm_bits = |x: f64| -> u64 {
+                    if x == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        x.to_bits()
+                    }
+                };
+                let mut grouped: BTreeMap<(String, u64, u64), (f64, f64, BTreeSet<String>)> =
+                    BTreeMap::new();
+                for (m, lo, hi, a) in &self.perf_slas_achieved {
+                    let key = (m.clone(), norm_bits(*lo), norm_bits(*hi));
+                    grouped
+                        .entry(key)
+                        .or_insert_with(|| (*lo, *hi, BTreeSet::new()))
+                        .2
+                        .insert(a.clone());
+                }
+                let items: Vec<String> = grouped
+                    .into_iter()
+                    .map(|((m, _, _), (lo, hi, arts))| {
+                        let bound = format_sla_bound(lo, hi);
+                        if arts.len() == 1 {
+                            let art = arts.iter().next().unwrap();
+                            format!("`{m}` {bound} by `{art}`")
+                        } else {
+                            format!("`{m}` {bound} ({})", arts.len())
+                        }
+                    })
                     .collect();
-                let line = trunc_oneline(&format!("Met: {}", items.join(", ")), 110);
+                let line = trunc_oneline(&format!("Met: {}", items.join(", ")), 180);
                 out.push_str(&format!("- {line}\n"));
             }
         }
 
         if !self.proven_interfaces.is_empty() {
             out.push_str("\n## Proven Interfaces\n");
-            let iface_line_cap = if max_chars.saturating_sub(out.len()) > 450 {
+            let shown_count = self.proven_interfaces.len().min(4);
+            let extra_bytes = if self.proven_interfaces.len() > 4 { 16 } else { 0 };
+            let remaining = max_chars.saturating_sub(out.len().saturating_add(extra_bytes));
+            let iface_line_cap = if remaining >= shown_count * 144 {
                 140
             } else {
-                88
+                (remaining / shown_count.max(1))
+                    .saturating_sub(4)
+                    .clamp(72, 140)
             };
             for (spec_name, card) in self.proven_interfaces.iter().take(4) {
                 let exports = if card.exports.is_empty() {
@@ -804,6 +833,7 @@ fn intern_pred(fs: &mut FullState<'_, '_>, pred: &Pred) -> Result<Value, EggErro
     match pred {
         Pred::Ge(m, v) => fs.add("Ge", (m.as_str(), *v)),
         Pred::Lt(m, v) => fs.add("Lt", (m.as_str(), *v)),
+        Pred::Le(m, v) => fs.add("Le", (m.as_str(), *v)),
         Pred::And(a, b) => {
             let va = intern_pred(fs, a)?;
             let vb = intern_pred(fs, b)?;
@@ -969,6 +999,199 @@ fn extract_unsolved_specs(extracted: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn validate_art_id(field: &str, id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err(format!("invalid {field}: artifact ID must not be empty"));
+    }
+    if let Some(bad) = id
+        .chars()
+        .find(|c| c.is_control() || c.is_whitespace() || *c == '<' || *c == '>')
+    {
+        return Err(format!(
+            "invalid {field} {id:?}: contains forbidden character {bad:?} (control, whitespace, '<', and '>' are not allowed in artifact IDs)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates event fields before writing to JSONL (not enforced during `load_jsonl` replay
+/// so historical logs with legacy malformed IDs remain readable).
+pub fn validate_event_for_append(ev: &EggEvent) -> Result<(), String> {
+    match ev {
+        EggEvent::V4 { inner } => match inner {
+            UnifiedEvent::RegisterArtifact { record } => {
+                validate_art_id("id", &record.id)?;
+                for (parent_id, _) in &record.uses {
+                    validate_art_id("uses.parent_art_id", parent_id)?;
+                }
+                Ok(())
+            }
+            UnifiedEvent::RecordCheckPass {
+                art_id,
+                harness_art,
+                ..
+            } => {
+                validate_art_id("art_id", art_id)?;
+                validate_art_id("harness_art", harness_art)?;
+                Ok(())
+            }
+            UnifiedEvent::RecordEvalPerf {
+                art_id,
+                harness_art,
+                ..
+            } => {
+                validate_art_id("art_id", art_id)?;
+                validate_art_id("harness_art", harness_art)?;
+                Ok(())
+            }
+            UnifiedEvent::RejectReview { art_id, .. }
+            | UnifiedEvent::ObserveEval { art_id, .. }
+            | UnifiedEvent::RecordEvidence { art_id, .. }
+            | UnifiedEvent::FlagFlaw { art_id, .. } => validate_art_id("art_id", art_id),
+            UnifiedEvent::RecordExploreDone { report_art, .. } => {
+                validate_art_id("report_art", report_art)
+            }
+            UnifiedEvent::RecordAdjudication { meta_art, .. } => {
+                validate_art_id("meta_art", meta_art)
+            }
+            UnifiedEvent::SupersedeArtifact {
+                old_art, new_art, ..
+            } => {
+                validate_art_id("old_art", old_art)?;
+                validate_art_id("new_art", new_art)?;
+                Ok(())
+            }
+            UnifiedEvent::AddRefinement { support_art, .. }
+            | UnifiedEvent::AddCandidate { support_art, .. } => {
+                validate_art_id("support_art", support_art)
+            }
+            _ => Ok(()),
+        },
+        EggEvent::RegisterHunk { art_id, .. }
+        | EggEvent::AssertSection { art_id, .. }
+        | EggEvent::SetArtConfidence { art_id, .. }
+        | EggEvent::RetractArtifact { art_id, .. }
+        | EggEvent::TagExploreArtifact { art_id, .. }
+        | EggEvent::RegisterInterface { art_id, .. } => validate_art_id("art_id", art_id),
+        EggEvent::DeclareMergePair { art1, art2 } => {
+            validate_art_id("art1", art1)?;
+            validate_art_id("art2", art2)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn collect_unproven_leaf_specs(
+    fs: &mut FullState<'_, '_>,
+    term: &TermExpr,
+    decompositions: &[(String, TermExpr)],
+    visiting: &mut HashSet<String>,
+    out: &mut BTreeSet<String>,
+) -> Result<(), EggError> {
+    match term {
+        TermExpr::SpecAtom(s) => {
+            let sv = intern_term(fs, term)?;
+            let is_comp = fs.contains("term-is-composite", sv)?;
+            let bodies: Vec<&TermExpr> = if is_comp {
+                decompositions
+                    .iter()
+                    .filter(|(lhs, _)| lhs == s)
+                    .map(|(_, rhs)| rhs)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !bodies.is_empty() && visiting.insert(s.clone()) {
+                for body in bodies {
+                    collect_unproven_leaf_specs(fs, body, decompositions, visiting, out)?;
+                }
+                visiting.remove(s);
+            } else {
+                let lst = fs
+                    .lookup("status", sv)?
+                    .map(|v| fs.value_to_base::<i64>(v))
+                    .unwrap_or(0);
+                let lbad = fs
+                    .lookup("epistemic-bad", sv)?
+                    .map(|v| fs.value_to_base::<i64>(v))
+                    .unwrap_or(0);
+                if lst < 2 || lbad > 0 {
+                    out.insert(s.clone());
+                }
+            }
+            Ok(())
+        }
+        TermExpr::And(a, b) | TermExpr::Compose(a, b) | TermExpr::App(a, b) => {
+            collect_unproven_leaf_specs(fs, a, decompositions, visiting, out)?;
+            collect_unproven_leaf_specs(fs, b, decompositions, visiting, out)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn diagnose_pred_failures(
+    art: &str,
+    pred: &Pred,
+    perf_lo: &HashMap<(String, String), f64>,
+    perf_hi: &HashMap<(String, String), f64>,
+    out: &mut Vec<String>,
+) {
+    let push_unique = |out: &mut Vec<String>, s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    match pred {
+        Pred::And(a, b) => {
+            diagnose_pred_failures(art, a, perf_lo, perf_hi, out);
+            diagnose_pred_failures(art, b, perf_lo, perf_hi, out);
+        }
+        Pred::Ge(m, thresh) => {
+            let key = (art.to_string(), m.clone());
+            match (perf_lo.get(&key), perf_hi.get(&key)) {
+                (Some(&lo), Some(&hi)) => {
+                    if lo > hi || lo < *thresh {
+                        push_unique(
+                            out,
+                            format!("fails Ge({m}, {thresh:?}): perf=[{lo}..{hi}]"),
+                        );
+                    }
+                }
+                _ => push_unique(out, format!("missing eval_perf: {m}")),
+            }
+        }
+        Pred::Lt(m, thresh) => {
+            let key = (art.to_string(), m.clone());
+            match (perf_lo.get(&key), perf_hi.get(&key)) {
+                (Some(&lo), Some(&hi)) => {
+                    if lo > hi || hi >= *thresh {
+                        push_unique(
+                            out,
+                            format!("fails Lt({m}, {thresh:?}): perf=[{lo}..{hi}]"),
+                        );
+                    }
+                }
+                _ => push_unique(out, format!("missing eval_perf: {m}")),
+            }
+        }
+        Pred::Le(m, thresh) => {
+            let key = (art.to_string(), m.clone());
+            match (perf_lo.get(&key), perf_hi.get(&key)) {
+                (Some(&lo), Some(&hi)) => {
+                    if lo > hi || hi > *thresh {
+                        push_unique(
+                            out,
+                            format!("fails Le({m}, {thresh:?}): perf=[{lo}..{hi}]"),
+                        );
+                    }
+                }
+                _ => push_unique(out, format!("missing eval_perf: {m}")),
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1295,7 +1518,9 @@ impl EggMind {
     fn is_readonly_lock_error(e: &std::io::Error) -> bool {
         matches!(
             e.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::NotFound
         )
     }
 
@@ -1331,6 +1556,9 @@ impl EggMind {
 
     /// Atomic batch append: acquires OS lock ONCE, validates every event in order, and flushes all lines.
     pub fn append_batch_jsonl(path: &Path, events: &[EggEvent]) -> Result<(), String> {
+        for ev in events {
+            validate_event_for_append(ev)?;
+        }
         let lock_file = Self::open_lock(path)?;
         lock_file
             .lock()
@@ -2665,6 +2893,24 @@ impl EggMind {
             })
             .map_err(|e| format!("read meets-pred for blocked_choice_details: {e}"))?;
 
+            let mut perf_lo_map: HashMap<(String, String), f64> = HashMap::new();
+            eg.function_entries("perf-lo", |e| {
+                let art = eg.value_to_base::<egglog::sort::S>(e.inputs[0]).0;
+                let metric = eg.value_to_base::<egglog::sort::S>(e.inputs[1]).0;
+                let val = eg.value_to_base::<egglog::sort::F>(e.output).0.0;
+                perf_lo_map.insert((art, metric), val);
+            })
+            .map_err(|e| format!("read perf-lo for blocked_choice_details: {e}"))?;
+
+            let mut perf_hi_map: HashMap<(String, String), f64> = HashMap::new();
+            eg.function_entries("perf-hi", |e| {
+                let art = eg.value_to_base::<egglog::sort::S>(e.inputs[0]).0;
+                let metric = eg.value_to_base::<egglog::sort::S>(e.inputs[1]).0;
+                let val = eg.value_to_base::<egglog::sort::F>(e.output).0.0;
+                perf_hi_map.insert((art, metric), val);
+            })
+            .map_err(|e| format!("read perf-hi for blocked_choice_details: {e}"))?;
+
             eg.update(|mut fs| {
                 let done_v = fs.add("Done", egglog::RawValues(vec![]))?;
                 let dead_v = fs.add("Dead", egglog::RawValues(vec![]))?;
@@ -2690,7 +2936,33 @@ impl EggMind {
                                     .map(|sv| fs.value_to_base::<i64>(sv))
                                     .unwrap_or(0);
                                 if st < 2 {
-                                    format!("{aid}: leaves unproven")
+                                    let mut visiting = HashSet::new();
+                                    let mut unproven_leaves = BTreeSet::new();
+                                    collect_unproven_leaf_specs(
+                                        &mut fs,
+                                        term,
+                                        &self.decompositions,
+                                        &mut visiting,
+                                        &mut unproven_leaves,
+                                    )?;
+                                    if unproven_leaves.is_empty() {
+                                        format!("{aid}: leaves unproven")
+                                    } else {
+                                        let shown: Vec<&str> = unproven_leaves
+                                            .iter()
+                                            .take(3)
+                                            .map(String::as_str)
+                                            .collect();
+                                        let extra = unproven_leaves.len().saturating_sub(3);
+                                        if extra > 0 {
+                                            format!(
+                                                "{aid}: leaves unproven: {} (+{extra} more)",
+                                                shown.join(", ")
+                                            )
+                                        } else {
+                                            format!("{aid}: leaves unproven: {}", shown.join(", "))
+                                        }
+                                    }
                                 } else {
                                     let impl_arts: Vec<&String> = implements_map
                                         .get(&tv)
@@ -2705,25 +2977,55 @@ impl EggMind {
                                             "{aid}: leaves proven, missing artifact with implements=\"{short_target}\""
                                         )
                                     } else {
-                                        let verified_arts: Vec<&String> = impl_arts
+                                        let mut verified_arts: Vec<&String> = impl_arts
                                             .iter()
                                             .copied()
                                             .filter(|a| verified_ids.contains(*a))
                                             .collect();
                                         if verified_arts.is_empty() {
                                             format!("{aid}: artifact {} needs verification", impl_arts[0])
-                                        } else if let Some(art) = verified_arts
-                                            .iter()
-                                            .find(|a| !meets_pred_set.contains(&((**a).clone(), pv)))
-                                        {
-                                            format!(
-                                                "{aid}: verified artifact {art} missing/failing SLA eval_perf"
-                                            )
                                         } else {
-                                            format!(
-                                                "{aid}: verified artifact {} missing/failing SLA eval_perf",
-                                                verified_arts[0]
-                                            )
+                                            verified_arts.sort_by(|a, b| {
+                                                let ra = art_ranks.get(*a).copied().unwrap_or(-1);
+                                                let rb = art_ranks.get(*b).copied().unwrap_or(-1);
+                                                rb.cmp(&ra).then_with(|| a.cmp(b))
+                                            });
+                                            let art = verified_arts
+                                                .iter()
+                                                .copied()
+                                                .find(|a| !meets_pred_set.contains(&((*a).clone(), pv)))
+                                                .unwrap_or(verified_arts[0]);
+                                            let mut failures = Vec::new();
+                                            diagnose_pred_failures(
+                                                art,
+                                                pred,
+                                                &perf_lo_map,
+                                                &perf_hi_map,
+                                                &mut failures,
+                                            );
+                                            if failures.is_empty() {
+                                                format!(
+                                                    "{aid}: verified artifact {art} missing/failing SLA eval_perf"
+                                                )
+                                            } else {
+                                                let shown: Vec<&str> = failures
+                                                    .iter()
+                                                    .take(2)
+                                                    .map(String::as_str)
+                                                    .collect();
+                                                let extra = failures.len().saturating_sub(2);
+                                                if extra > 0 {
+                                                    format!(
+                                                        "{aid}: verified artifact {art} {} (+{extra} more)",
+                                                        shown.join(", ")
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{aid}: verified artifact {art} {}",
+                                                        shown.join(", ")
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3646,7 +3948,9 @@ mod plane7_tests {
             "expected actionable missing implements diagnostic, got: {details:?}"
         );
         assert!(
-            details.iter().any(|d| d == "arch_b: leaves unproven"),
+            details
+                .iter()
+                .any(|d| d == "arch_b: leaves unproven: choice__b"),
             "expected leaves unproven diagnostic for arch_b, got: {details:?}"
         );
         let (txt1, mask1) = s1.render_compact(2000);
@@ -3683,15 +3987,15 @@ mod plane7_tests {
             "expected needs verification diagnostic, got: {details2:?}"
         );
 
-        // Now prove art_a_impl without eval_perf -> missing/failing SLA eval_perf
+        // Now prove art_a_impl without eval_perf -> exact missing eval_perf diagnostic
         prove_art(&mut mem, "art_a_impl", "harness");
         let s3 = mem.tick().unwrap();
         let details3 = &s3.blocked_choice_details["bakeoff"];
         assert!(
             details3
                 .iter()
-                .any(|d| d == "arch_a: verified artifact art_a_impl missing/failing SLA eval_perf"),
-            "expected missing/failing SLA eval_perf diagnostic, got: {details3:?}"
+                .any(|d| d == "arch_a: verified artifact art_a_impl missing eval_perf: score"),
+            "expected missing eval_perf diagnostic, got: {details3:?}"
         );
     }
 
@@ -5552,6 +5856,634 @@ mod v62_tests {
         assert!(
             append_res.is_err(),
             "mutating append_jsonl must still fail on read-only directory"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v63_tests {
+    use super::*;
+    use crate::base::UnifiedArtifact;
+
+    fn spec(name: &str) -> TermExpr {
+        TermExpr::SpecAtom(name.to_string())
+    }
+
+    fn compose(a: TermExpr, b: TermExpr) -> TermExpr {
+        TermExpr::Compose(Box::new(a), Box::new(b))
+    }
+
+    fn schema(name: &str) -> TyExpr {
+        TyExpr::Schema(name.to_string())
+    }
+
+    fn reg_art(
+        mem: &mut EggMind,
+        id: &str,
+        author: &str,
+        dom: Option<TyExpr>,
+        cod: Option<TyExpr>,
+        implements: Option<TermExpr>,
+        uses: Vec<(&str, &str)>,
+    ) {
+        mem.apply(
+            UnifiedEvent::RegisterArtifact {
+                record: UnifiedArtifact {
+                    id: id.to_string(),
+                    author: author.to_string(),
+                    content_sha: format!("sha-{id}"),
+                    dom,
+                    cod,
+                    implements,
+                    uses: uses
+                        .into_iter()
+                        .map(|(p, f)| (p.to_string(), f.to_string()))
+                        .collect(),
+                    perf_metrics: vec![],
+                },
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn prove_art(mem: &mut EggMind, id: &str, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Mech,
+                actor: "ci".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Critic,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn record_perf(mem: &mut EggMind, art_id: &str, metric: &str, lo: f64, hi: f64, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordEvalPerf {
+                art_id: art_id.to_string(),
+                metric: metric.to_string(),
+                lo,
+                hi,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v63_pred_le_satisfies_zero_bound_and_rejects_above() {
+        // Verify serde representation matches {"Le":["timeout_rate_pct",0.0]}
+        let p = Pred::le("timeout_rate_pct", 0.0);
+        let serialized = serde_json::to_string(&p).unwrap();
+        assert_eq!(serialized, r#"{"Le":["timeout_rate_pct",0.0]}"#);
+        let roundtrip: Pred = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, p);
+
+        // Case 1: hi == 0.0 satisfies Pred::Le("timeout_rate_pct", 0.0)
+        let mut mem_ok = EggMind::new("root");
+        reg_art(&mut mem_ok, "harness", "qa", None, None, None, vec![]);
+        mem_ok
+            .apply(
+                UnifiedEvent::DefineSpec {
+                    name: "router_a".into(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_ok
+            .apply(
+                UnifiedEvent::AddRefinement {
+                    htn_id: "root".into(),
+                    plan_id: "p1".into(),
+                    subgoal: UnifiedGoal::open_best_of(Dir::Max, "speedup", "best", "arch"),
+                    support_art: "harness".into(),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_ok
+            .apply(
+                UnifiedEvent::AddCandidate {
+                    choice: "arch".into(),
+                    approach_id: "a".into(),
+                    subgoal: UnifiedGoal::require(
+                        spec("router_a"),
+                        "tag_a",
+                        Pred::and(Pred::le("timeout_rate_pct", 0.0), Pred::ge("speedup", 1.25)),
+                    ),
+                    target_tag: "tag_a".into(),
+                    support_art: "harness".into(),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_ok
+            .apply(UnifiedEvent::CloseChoice { choice: "arch".into() }.into())
+            .unwrap();
+        reg_art(
+            &mut mem_ok,
+            "art_zero",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("router_a")),
+            vec![],
+        );
+        prove_art(&mut mem_ok, "art_zero", "harness");
+        record_perf(&mut mem_ok, "art_zero", "timeout_rate_pct", 0.0, 0.0, "harness");
+        record_perf(&mut mem_ok, "art_zero", "speedup", 2.0, 2.0, "harness");
+
+        let s_ok = mem_ok.tick().unwrap();
+        assert_eq!(s_ok.root_status, RootStatus::Done);
+        assert_eq!(
+            s_ok.selected_winners.get("best").map(String::as_str),
+            Some("art_zero")
+        );
+        assert_eq!(s_ok.session_hazards, 0);
+
+        // Case 2: hi == 0.1 (> 0.0) is rejected by Pred::Le("timeout_rate_pct", 0.0)
+        let mut mem_bad = EggMind::new("root");
+        reg_art(&mut mem_bad, "harness", "qa", None, None, None, vec![]);
+        mem_bad
+            .apply(
+                UnifiedEvent::DefineSpec {
+                    name: "router_a".into(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_bad
+            .apply(
+                UnifiedEvent::AddRefinement {
+                    htn_id: "root".into(),
+                    plan_id: "p1".into(),
+                    subgoal: UnifiedGoal::open_best_of(Dir::Max, "speedup", "best", "arch"),
+                    support_art: "harness".into(),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_bad
+            .apply(
+                UnifiedEvent::AddCandidate {
+                    choice: "arch".into(),
+                    approach_id: "a".into(),
+                    subgoal: UnifiedGoal::require(
+                        spec("router_a"),
+                        "tag_a",
+                        Pred::and(Pred::le("timeout_rate_pct", 0.0), Pred::ge("speedup", 1.25)),
+                    ),
+                    target_tag: "tag_a".into(),
+                    support_art: "harness".into(),
+                }
+                .into(),
+            )
+            .unwrap();
+        mem_bad
+            .apply(UnifiedEvent::CloseChoice { choice: "arch".into() }.into())
+            .unwrap();
+        reg_art(
+            &mut mem_bad,
+            "art_above",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("router_a")),
+            vec![],
+        );
+        prove_art(&mut mem_bad, "art_above", "harness");
+        record_perf(&mut mem_bad, "art_above", "timeout_rate_pct", 0.0, 0.1, "harness");
+        record_perf(&mut mem_bad, "art_above", "speedup", 2.0, 2.0, "harness");
+
+        let s_bad = mem_bad.tick().unwrap();
+        assert_eq!(s_bad.root_status, RootStatus::Active);
+        assert!(s_bad.selected_winners.is_empty());
+        assert!(s_bad.blocked_choices.contains("arch"));
+        let details = &s_bad.blocked_choice_details["arch"];
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("fails Le(timeout_rate_pct, 0.0): perf=[0..0.1]")),
+            "expected exact Le failure detail, got: {details:?}"
+        );
+    }
+
+    #[test]
+    fn v63_blocked_choice_details_shows_exact_failing_pred_and_unproven_leaves() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for (n, d, c) in [
+            ("cand_sidecar", TyExpr::Unit, schema("Router")),
+            ("sp_telemetry", TyExpr::Unit, schema("T")),
+            ("sp_scheduler", schema("T"), schema("S")),
+            ("sp_gateway", schema("S"), schema("Router")),
+            ("cand_native", TyExpr::Unit, schema("Router")),
+        ] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: n.into(),
+                    dom: d,
+                    cod: c,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        mem.apply(EggEvent::DecomposeSpec {
+            spec_name: "cand_sidecar".into(),
+            body: compose(
+                spec("sp_telemetry"),
+                compose(spec("sp_scheduler"), spec("sp_gateway")),
+            ),
+        })
+        .unwrap();
+
+        let pred = Pred::and(
+            Pred::lt("timeout_rate_pct", 0.0),
+            Pred::ge("routing_speedup", 1.25),
+        );
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::open_best_of(Dir::Max, "routing_speedup", "best", "fleet_arch"),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "fleet_arch".into(),
+                approach_id: "sidecar".into(),
+                subgoal: UnifiedGoal::require(spec("cand_sidecar"), "tag_s", pred.clone()),
+                target_tag: "tag_s".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddCandidate {
+                choice: "fleet_arch".into(),
+                approach_id: "native".into(),
+                subgoal: UnifiedGoal::require(spec("cand_native"), "tag_n", pred),
+                target_tag: "tag_n".into(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(UnifiedEvent::CloseChoice { choice: "fleet_arch".into() }.into())
+            .unwrap();
+
+        // Sidecar: sp_scheduler proven, sp_telemetry only Mech-tested (status=1), sp_gateway missing
+        reg_art(
+            &mut mem,
+            "sched_r1",
+            "b1",
+            Some(schema("T")),
+            Some(schema("S")),
+            Some(spec("sp_scheduler")),
+            vec![],
+        );
+        prove_art(&mut mem, "sched_r1", "harness");
+        reg_art(
+            &mut mem,
+            "telem_r1",
+            "b2",
+            Some(TyExpr::Unit),
+            Some(schema("T")),
+            Some(spec("sp_telemetry")),
+            vec![],
+        );
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: "telem_r1".into(),
+                kind: CheckKind::Mech,
+                actor: "ci".into(),
+                harness_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Native: verified artifact with timeout_rate_pct=[0..0] (fails Lt 0.0) and missing routing_speedup
+        reg_art(
+            &mut mem,
+            "native_r1",
+            "b3",
+            Some(TyExpr::Unit),
+            Some(schema("Router")),
+            Some(spec("cand_native")),
+            vec![],
+        );
+        prove_art(&mut mem, "native_r1", "harness");
+        record_perf(&mut mem, "native_r1", "timeout_rate_pct", 0.0, 0.0, "harness");
+
+        let snap = mem.tick().unwrap();
+        let details = snap
+            .blocked_choice_details
+            .get("fleet_arch")
+            .expect("expected blocked_choice_details for fleet_arch");
+        assert!(
+            details
+                .iter()
+                .any(|d| d == "sidecar: leaves unproven: sp_gateway, sp_telemetry"),
+            "expected specific unproven leaf names (excluding proven sp_scheduler), got: {details:?}"
+        );
+        assert!(
+            details.iter().any(|d| {
+                d == "native: verified artifact native_r1 fails Lt(timeout_rate_pct, 0.0): perf=[0..0], missing eval_perf: routing_speedup"
+            }),
+            "expected exact failing pred + missing eval_perf, got: {details:?}"
+        );
+
+        let (rendered, mask) = snap.render_compact(1500);
+        assert_eq!(mask & snap.session_hazards, snap.session_hazards);
+        assert!(
+            rendered.contains("`contender:fleet_arch:sidecar`: leaves unproven: sp_gateway, sp_telemetry"),
+            "missing contender sidecar detail in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("`contender:fleet_arch:native`: verified artifact native_r1 fails Lt(timeout_rate_pct, 0.0): perf=[0..0], missing eval_perf: routing_speedup"),
+            "missing contender native detail in:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn v63_append_rejects_control_chars_in_art_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "egg_mind_v63_artid_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("state.jsonl");
+
+        EggMind::append_jsonl(
+            &log_path,
+            &EggEvent::V4 {
+                inner: UnifiedEvent::Init {
+                    root_idea: "validate_root".into(),
+                },
+            },
+        )
+        .unwrap();
+
+        let bad_ids = [
+            "sp_gateway_r1\n</parameter>",
+            "",
+            "bad id with space",
+            "bad\tid",
+            "bad\rid",
+            "bad<tag>",
+        ];
+        for bad in bad_ids {
+            let reg_ev = EggEvent::V4 {
+                inner: UnifiedEvent::RegisterArtifact {
+                    record: UnifiedArtifact {
+                        id: bad.to_string(),
+                        author: "builder".into(),
+                        content_sha: "sha".into(),
+                        dom: None,
+                        cod: None,
+                        implements: None,
+                        uses: vec![],
+                        perf_metrics: vec![],
+                    },
+                },
+            };
+            let err = EggMind::append_jsonl(&log_path, &reg_ev)
+                .expect_err(&format!("expected RegisterArtifact to reject {bad:?}"));
+            if !bad.is_empty() {
+                assert!(
+                    err.contains(&format!("{bad:?}")),
+                    "error must mention offending ID {bad:?}, got: {err}"
+                );
+            }
+
+            let check_ev = EggEvent::V4 {
+                inner: UnifiedEvent::RecordCheckPass {
+                    art_id: "valid_art".into(),
+                    kind: CheckKind::Mech,
+                    actor: "ci".into(),
+                    harness_art: bad.to_string(),
+                },
+            };
+            assert!(
+                EggMind::append_jsonl(&log_path, &check_ev).is_err(),
+                "expected RecordCheckPass to reject bad harness_art {bad:?}"
+            );
+
+            let sup_ev = EggEvent::V4 {
+                inner: UnifiedEvent::SupersedeArtifact {
+                    old_art: bad.to_string(),
+                    new_art: "valid_art".into(),
+                    breaking: false,
+                },
+            };
+            assert!(
+                EggMind::append_jsonl(&log_path, &sup_ev).is_err(),
+                "expected SupersedeArtifact to reject bad old_art {bad:?}"
+            );
+        }
+
+        // Historical log compatibility: a legacy line with newline/angle-bracket in art_id still loads via load_jsonl!
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            let legacy = serde_json::to_string(&UnifiedEvent::RecordCheckPass {
+                art_id: "sp_gateway_r1\n</parameter>".into(),
+                kind: CheckKind::Mech,
+                actor: "ci".into(),
+                harness_art: "ci_harness".into(),
+            })
+            .unwrap();
+            writeln!(f, "{legacy}").unwrap();
+        }
+        let loaded = EggMind::load_jsonl(&log_path)
+            .expect("load_jsonl must remain backward-compatible with legacy malformed art_id lines");
+        assert_eq!(loaded.base.checks.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v63_render_compact_groups_sla_met_and_caps_leases() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "harness", "qa", None, None, None, vec![]);
+        for (m, lo, hi) in [
+            ("tests_passed", 10.0, 1_000_000_000.0),
+            ("timeout_rate_pct", -1_000_000_000.0, 0.0),
+            ("p95_overhead_ms", -1_000_000_000.0, 25.0),
+            ("routing_speedup", 1.25, 1_000_000_000.0),
+        ] {
+            mem.apply(
+                UnifiedEvent::SetSla {
+                    metric: m.into(),
+                    min_lo: lo,
+                    max_hi: hi,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+
+        // 3 proven artifacts each passing all 4 SLAs (12 total perf_slas_achieved rows)
+        for i in 1..=3 {
+            let aid = format!("proven_router_r{i}");
+            let sname = format!("done_spec_{i}");
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: sname.clone(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+            reg_art(
+                &mut mem,
+                &aid,
+                "builder",
+                Some(TyExpr::Unit),
+                Some(schema("Router")),
+                Some(spec(&sname)),
+                vec![],
+            );
+            prove_art(&mut mem, &aid, "harness");
+            record_perf(&mut mem, &aid, "tests_passed", 25.0, 25.0, "harness");
+            record_perf(&mut mem, &aid, "timeout_rate_pct", 0.0, 0.0, "harness");
+            record_perf(&mut mem, &aid, "p95_overhead_ms", 8.0, 8.0, "harness");
+            record_perf(&mut mem, &aid, "routing_speedup", 2.5, 2.5, "harness");
+        }
+        mem.apply(EggEvent::RegisterInterface {
+            art_id: "proven_router_r1".into(),
+            spec_name: "done_spec_1".into(),
+            file: "src/router.py".into(),
+            exports: vec!["build_router".into()],
+            signature: "build_router() -> Router".into(),
+        })
+        .unwrap();
+
+        // 6 active leases with long compound RequireTerm goals (> 120 chars each)
+        let mut active_goal: Option<UnifiedGoal> = None;
+        let long_pred = Pred::and(
+            Pred::and(
+                Pred::le("timeout_rate_pct", 0.0),
+                Pred::lt("p95_overhead_ms", 25.0),
+            ),
+            Pred::ge("routing_speedup", 1.25),
+        );
+        for i in 1..=6 {
+            let sname = format!("very_long_contender_specification_name_number_{i}");
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: sname.clone(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Router"),
+                }
+                .into(),
+            )
+            .unwrap();
+            let g = UnifiedGoal::require(spec(&sname), format!("tag_{sname}"), long_pred.clone());
+            mem.apply(
+                UnifiedEvent::AssignWorker {
+                    worker_id: format!("worker_{i}"),
+                    goal: g.clone(),
+                }
+                .into(),
+            )
+            .unwrap();
+            active_goal = Some(match active_goal {
+                None => g,
+                Some(acc) => UnifiedGoal::and(acc, g),
+            });
+        }
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: active_goal.unwrap(),
+                support_art: "harness".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let snap = mem.tick().unwrap();
+        assert_eq!(snap.active_leases.len(), 6);
+        assert_eq!(snap.perf_slas_achieved.len(), 12);
+
+        let (rendered, mask) = snap.render_compact(1500);
+        assert_eq!(mask & snap.session_hazards, snap.session_hazards);
+        assert!(
+            rendered.len() <= 1500,
+            "render_compact(1500) exceeded budget: {}",
+            rendered.len()
+        );
+
+        // Leases capped at 4 + (+2 more), each truncated to <= 48 chars
+        let leases_line = rendered
+            .lines()
+            .find(|l| l.starts_with("- leases"))
+            .unwrap_or_else(|| panic!("expected - leases line in:\n{rendered}"));
+        assert!(
+            leases_line.contains("(+2 more)"),
+            "expected 6 leases capped to 4 + (+2 more): {leases_line}"
+        );
+        assert!(
+            !leases_line.contains("worker_5") && !leases_line.contains("worker_6"),
+            "leases beyond 4 must be hidden: {leases_line}"
+        );
+        assert!(
+            leases_line.contains('…'),
+            "long lease goals must be truncated with ellipsis: {leases_line}"
+        );
+
+        // All 4 SLAs visible on grouped Met line!
+        let met_line = rendered
+            .lines()
+            .find(|l| l.starts_with("- Met:"))
+            .unwrap_or_else(|| panic!("expected - Met: line in:\n{rendered}"));
+        for expected in [
+            "`tests_passed` >= 10 (3)",
+            "`timeout_rate_pct` <= 0 (3)",
+            "`p95_overhead_ms` <= 25 (3)",
+            "`routing_speedup` >= 1.25 (3)",
+        ] {
+            assert!(
+                met_line.contains(expected),
+                "expected grouped SLA {expected} in Met line:\n{met_line}"
+            );
+        }
+
+        // Proven Interfaces must remain visible (not pushed past 1500 chars by leases!)
+        assert!(
+            rendered.contains("## Proven Interfaces") && rendered.contains("build_router"),
+            "Proven Interfaces must remain visible within 1500-char budget:\n{rendered}"
         );
     }
 }

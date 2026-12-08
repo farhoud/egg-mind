@@ -7,18 +7,19 @@
 - **Earned Two-Tier Trust & Anti-Self-Verification:** Artifacts earn `Draft (0)` -> `Tested (1)` -> `Proven (2)` strictly through mechanical tests plus independent `critic != author` review, with facet-scoped taint and revision-safe staleness propagation.
 - **Typed Refinement E-Graph & Algebraic Divide-and-Conquer:** Decompose coarse specs into typed `Compose` / `And` / `App` leaf graphs (`DecomposeSpec`). Proving a shared leaf (e.g., `spec:mock_fleet`) upgrades every contender referencing it simultaneously via congruence closure.
 - **Pre-Spawn & Pre-Merge Safety Planes:** Statically catches `slot-mismatch`, `role-violation`, `deadlock`, `unprojectable-branch`, `inactive-goal-lease`, `inactive-spec-submit`, overlapping file hunks (`patch-conflict`), and worktree contract disagreements (`gluing-obstruction`) before workers waste tokens.
-- **Conservative Provenance & Liquid SLAs:** Propagates idempotent `(max, min)` K-semiring provenance (zero noisy-OR correlation inflation), compositional `latency` / `memory` / `throughput` interval bounds, and draft-inclusive performance SLA failure diagnostics.
-- **Cycle Algebra & Zero-Starvation Compression:** First-class `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` (Proven Interface Map), and fixed-budget `render_compact(1500)` guaranteeing every active hazard bit is rendered with 0% frontier starvation.
-- **Pi + Subzero Multi-Agent Integration:** Modular Pi extension providing 13 ergonomic tools (including `egg_interfaces` and `egg_inspect`), 4 role skills (`skills/`), conditional cache-stable `before_agent_start` invariant injection, Turn-0 post-compaction state cards, `/egg` status command, and zero-token `subzero:turn-settled` lease cleanup.
+- **Conservative Provenance & Liquid SLAs:** Propagates idempotent `(max, min)` K-semiring provenance (zero noisy-OR correlation inflation), compositional `latency` / `memory` / `throughput` interval bounds, inclusive upper-bound predicates (`Pred::Le`, `<=`), and draft-inclusive performance SLA failure diagnostics.
+- **Cycle Algebra & Zero-Starvation Compression:** First-class `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` (Proven Interface Map with draft fallback), and fixed-budget `render_compact(1500)` guaranteeing every active hazard bit is rendered with 0% frontier starvation.
+- **Pi + Subzero Multi-Agent Integration:** Modular Pi extension providing 13 ergonomic tools (including `egg_interfaces` with draft fallback and `egg_inspect` with full artifact pass/supersede lineage), 5 skills (`skills/`, including adaptive multi-turn `egg-mind-seed` for developers & data scientists), conditional cache-stable `before_agent_start` invariant injection, Turn-0 post-compaction state cards, `/egg` status command, and zero-token `subzero:turn-settled` lease cleanup.
 
 ## Repository Layout
 
 ```text
 egg-mind/
 ├── Cargo.toml
-├── package.json                  # Root Pi package manifest (exposes extension + 4 skills)
+├── package.json                  # Root Pi package manifest (exposes extension + 5 skills)
 ├── README.md
 ├── skills/
+│   ├── egg-mind-seed/SKILL.md         # Interactive idea -> SEED_IDEA.md + first prompt builder (Developer & Data Science)
 │   ├── egg-mind-coordinator/SKILL.md  # Coordinator playbook (staged leaves, Oracle Gate, subzero patterns)
 │   ├── egg-mind-explorer/SKILL.md     # Read-only explorer worker contract
 │   ├── egg-mind-builder/SKILL.md      # Isolated worktree builder worker contract
@@ -36,10 +37,11 @@ egg-mind/
 │   ├── trust_and_refinement.rs   # Planes 1–3: trust/taint, typed refinement e-graph, epistemics & HTN/OpenBestOf
 │   ├── protocol_and_sheaf.rs     # Planes 4–6: protocol/slots, patch/sheaf, K-semiring, liquid SLAs & hazards
 │   ├── divide_conquer.rs         # Plane 7: DecomposeSpec, leaf/integrate frontiers & CostModel
-│   ├── cycles_and_replay.rs      # v6 Cycle Algebra, Plane 7b reachability, budgeted render_compact & 235/300-prefix replay
+│   ├── cycles_and_replay.rs      # v6 Cycle Algebra, Plane 7b reachability, budgeted render_compact & 235/300/440-prefix replay
 │   └── fixtures/
 │       ├── q_fleet_235.jsonl     # Real 235-event multi-day swarm replay fixture (v5.1)
-│       └── q_fleet_300.jsonl     # Real 300-event completed swarm replay fixture (v0.6.1)
+│       ├── q_fleet_300.jsonl     # Real 300-event completed swarm replay fixture (v0.6.1)
+│       └── q_fleet_440.jsonl     # Real 440-event multi-contender swarm replay fixture (v0.6.3)
 ├── extensions/
 │   └── pi/
 │       ├── package.json
@@ -47,9 +49,9 @@ egg-mind/
 │       ├── lib/
 │       │   ├── state.mjs         # Sidecar state, handle pruning, artifact resolution, JSONL readers
 │       │   ├── dsl.mjs           # Term/Type/Goal DSL parsing & staged composite validation
-│       │   ├── runner.mjs        # Binary resolution, egg_interfaces, egg_inspect & compaction card renderers
+│       │   ├── runner.mjs        # Binary resolution, egg_interfaces (draft fallback), egg_inspect (lineage) & compaction cards
 │       │   └── prompts.mjs       # Role-aware cache-stable invariant prompt builder
-│       └── test.mjs              # 8-suite Node integration test suite for the Pi extension
+│       └── test.mjs              # 9-suite Node integration test suite for the Pi extension
 └── docs/
     ├── OLOG.md                   # Complete v6 Ontology + Algebra specification
     ├── ARCHITECTURE.md           # 3-layer engine, Pi extension & swarm topology guide
@@ -70,10 +72,10 @@ The release binary is written to `./target/release/egg_mind`.
 ### 2. Run All Tests
 
 ```bash
-# Rust engine, algebra, divide-and-conquer, and 235/300-prefix replay tests
+# Rust engine, algebra, divide-and-conquer, and 235/300/440-prefix replay tests
 cargo test --release --offline
 
-# Pi extension unit & lifecycle tests
+# Pi extension unit & lifecycle tests (9 suites)
 EGG_MIND_BIN=./target/release/egg_mind node extensions/pi/test.mjs
 ```
 

@@ -33,6 +33,7 @@ pub enum Dir {
 pub enum Pred {
     Ge(String, f64),
     Lt(String, f64),
+    Le(String, f64),
     And(Box<Pred>, Box<Pred>),
 }
 
@@ -42,6 +43,9 @@ impl Pred {
     }
     pub fn lt(metric: impl Into<String>, thresh: f64) -> Self {
         Self::Lt(metric.into(), thresh)
+    }
+    pub fn le(metric: impl Into<String>, thresh: f64) -> Self {
+        Self::Le(metric.into(), thresh)
     }
     pub fn and(a: Pred, b: Pred) -> Self {
         Self::And(Box::new(a), Box::new(b))

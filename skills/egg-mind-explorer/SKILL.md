@@ -22,7 +22,7 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
     files: [".agents/reports/<topic>.md"]
   })
   ```
-  Tagging `topic` allows an independent critic's `pass_critic` to auto-close `Explore(<topic>)`.
+  Tagging `topic` allows an independent critic's `pass_critic` to auto-close `Explore(<topic>)`. Only pass `uses` on `egg_submit` for registered `egg-mind` artifact IDs (e.g. `uses: ["prior_art_id"]`), **never** repo file paths like `"SEED_IDEA.md"`.
 - **Record concrete design hypotheses** via `egg_observe`:
   ```jsonc
   egg_observe({

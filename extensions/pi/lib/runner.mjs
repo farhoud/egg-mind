@@ -240,17 +240,37 @@ export function formatInterfacesSection(
 ) {
   const map = readJsonFile(sidecarPathReadOnly(root, 'interfaces.json'), {});
   const specFilter = normalizeSpecFilter(spec);
-  const rows = Object.values(map).filter((item) => {
+  const strippedFilter = specFilter ? specFilter.replace(/_r\d+(?:_\d+)?$/, '') : undefined;
+
+  const matchesSpec = (item) => {
+    if (!specFilter) return true;
+    const itemSpec = normalizeSpecFilter(item.spec_name);
+    const itemImpl = normalizeSpecFilter(item.implements);
+    const artId = typeof item.art_id === 'string' ? item.art_id : '';
+    const check = (f) =>
+      Boolean(f) &&
+      (itemSpec === f || itemImpl === f || artId === f || artId.startsWith(f));
+    if (check(specFilter)) return true;
+    if (strippedFilter && strippedFilter !== specFilter && check(strippedFilter)) return true;
+    return false;
+  };
+
+  const candidates = Object.values(map).filter((item) => {
     if (!item || typeof item !== 'object') return false;
-    if (!includeUnproven && item.proven !== true) return false;
-    if (specFilter) {
-      const itemSpec = normalizeSpecFilter(item.spec_name);
-      const itemImpl = normalizeSpecFilter(item.implements);
-      const artMatches = typeof item.art_id === 'string' && item.art_id.startsWith(specFilter);
-      if (itemSpec !== specFilter && itemImpl !== specFilter && !artMatches) return false;
-    }
+    if (!matchesSpec(item)) return false;
     return Array.isArray(item.entries) && item.entries.length > 0;
   });
+
+  let draftFallback = false;
+  let rows = candidates.filter((item) => includeUnproven || item.proven === true);
+  if (rows.length === 0 && !compact && specFilter && !includeUnproven) {
+    const draftRows = candidates.filter((item) => item.proven !== true);
+    if (draftRows.length > 0) {
+      rows = draftRows;
+      draftFallback = true;
+    }
+  }
+
   if (rows.length === 0) {
     if (compact) return '';
     return specFilter
@@ -277,7 +297,9 @@ export function formatInterfacesSection(
     return `Proven Interfaces: ${parts.join('; ')}`;
   }
 
-  const header = `## Proven Interface Map${specFilter ? ` (spec: ${specFilter})` : ''}`;
+  const header = draftFallback
+    ? `## Proven Interface Map (spec: ${specFilter} — draft fallback: no proven interface yet)`
+    : `## Proven Interface Map${specFilter ? ` (spec: ${specFilter})` : ''}`;
   const lines = [header];
   let curLen = header.length;
   let shown = 0;
@@ -403,6 +425,7 @@ export function formatInspectReport(
 
   const artifacts = new Map();
   const artifactOrder = [];
+  const supersedesByNew = new Map();
   const slas = new Map();
   const evalPerfByArt = new Map();
   const rejections = [];
@@ -419,12 +442,16 @@ export function formatInspectReport(
       const rec = {
         id,
         author: ev.record.author || 'unknown',
+        contentSha: ev.record.content_sha || '',
         implementsSpec: specAtom,
         implementsStr: termToDisplay(ev.record.implements),
+        uses: Array.isArray(ev.record.uses) ? ev.record.uses : [],
         retracted: false,
         retractReason: '',
         supersededBy: [],
+        supersedes: [],
         hasMech: false,
+        mechActors: new Set(),
         criticActors: new Set(),
         topics: new Set(),
       };
@@ -439,11 +466,19 @@ export function formatInspectReport(
     } else if (ev.event === 'SupersedeArtifact' && typeof ev.old_art === 'string') {
       const a = artifacts.get(ev.old_art);
       if (a && typeof ev.new_art === 'string') a.supersededBy.push(ev.new_art);
+      if (typeof ev.new_art === 'string') {
+        if (!supersedesByNew.has(ev.new_art)) supersedesByNew.set(ev.new_art, []);
+        supersedesByNew.get(ev.new_art).push(ev.old_art);
+      }
     } else if (ev.event === 'RecordCheckPass' && typeof ev.art_id === 'string') {
       const a = artifacts.get(ev.art_id);
       if (a) {
-        if (ev.kind === 'Mech') a.hasMech = true;
-        else if (ev.kind === 'Critic' && typeof ev.actor === 'string') a.criticActors.add(ev.actor);
+        if (ev.kind === 'Mech') {
+          a.hasMech = true;
+          if (typeof ev.actor === 'string') a.mechActors.add(ev.actor);
+        } else if (ev.kind === 'Critic' && typeof ev.actor === 'string') {
+          a.criticActors.add(ev.actor);
+        }
       }
     } else if (
       (ev.event === 'TagExploreArtifact' && typeof ev.art_id === 'string') ||
@@ -589,6 +624,83 @@ export function formatInspectReport(
     return truncateBlock(lines.join('\n'), secBudget);
   };
 
+  for (const [newId, olds] of supersedesByNew.entries()) {
+    const a = artifacts.get(newId);
+    if (a) a.supersedes.push(...olds);
+  }
+
+  const formatSingleArtifactLineage = (a) => {
+    const lines = [`## Artifact Lineage (${a.id})`];
+    const shaBit = a.contentSha ? `, sha=${a.contentSha}` : '';
+    lines.push(`- Registered: implements \`${a.implementsStr}\`, author=${a.author}${shaBit}`);
+    if (a.uses.length > 0) {
+      const useStr = a.uses
+        .map((u) => (Array.isArray(u) ? `${u[0]}${u[1] && u[1] !== '*' ? `:${u[1]}` : ''}` : String(u)))
+        .join(', ');
+      lines.push(`- Uses: ${useStr}`);
+    }
+    const checks = [];
+    if (a.hasMech) {
+      const mActors = [...a.mechActors];
+      checks.push(mActors.length ? `mech(${mActors.join(',')})` : 'mech');
+    }
+    if (a.criticActors.size > 0) {
+      checks.push(`critic(${[...a.criticActors].join(',')})`);
+    }
+    lines.push(`- Checks: [${checks.length ? checks.join(', ') : 'none'}]`);
+    const perfMap = evalPerfByArt.get(a.id);
+    if (perfMap && perfMap.size > 0) {
+      const perfStr = [...perfMap.values()]
+        .map((m) => {
+          const valStr = m.lo === m.hi ? String(m.lo) : `[${m.lo}, ${m.hi}]`;
+          const verdict = checkSlaPass(m.lo, m.hi, slas.get(m.metric));
+          const tag = verdict === true ? ' PASS' : verdict === false ? ' FAIL' : '';
+          return `${m.metric}=${valStr}${tag}`;
+        })
+        .join(', ');
+      lines.push(`- Eval Perf: ${perfStr}`);
+    }
+    const artFlaws = flaws.filter((f) => f.art_id === a.id);
+    if (artFlaws.length > 0) {
+      const flawStr = artFlaws
+        .map((f) => {
+          const spill = extractSpillFromText(root, f.reason, undefined);
+          const text = spill.content || f.reason;
+          return `facet=${f.facet}: ${text.slice(0, 80)}${text.length > 80 ? '…' : ''}`;
+        })
+        .join('; ');
+      lines.push(`- Flaws (${artFlaws.length}): ${flawStr}`);
+    }
+    const artRejects = rejections.filter((r) => r.art_id === a.id);
+    if (artRejects.length > 0) {
+      const rejStr = artRejects
+        .map((r) => {
+          const spill = extractSpillFromText(root, r.feedback, r.art_id);
+          const text = spill.content || r.feedback;
+          return `${text.slice(0, 80)}${text.length > 80 ? '…' : ''}`;
+        })
+        .join('; ');
+      lines.push(`- Rejections (${artRejects.length}): ${rejStr}`);
+    }
+    const supBits = [];
+    if (a.supersedes.length > 0) supBits.push(`supersedes=${a.supersedes.join(',')}`);
+    if (a.supersededBy.length > 0) supBits.push(`superseded_by=${a.supersededBy.join(',')}`);
+    if (supBits.length > 0) {
+      lines.push(`- Revision: ${supBits.join(', ')}`);
+    }
+    if (a.retracted) {
+      lines.push(`- Retracted: yes${a.retractReason ? ` (${a.retractReason})` : ''}`);
+    }
+    return lines.join('\n');
+  };
+
+  const renderLineage = (secBudget) => {
+    if (!artFilter) return '';
+    const a = artifacts.get(artFilter);
+    if (!a) return '';
+    return truncateBlock(formatSingleArtifactLineage(a), secBudget);
+  };
+
   const renderArtifacts = (secBudget) => {
     const filtered = artifactOrder.filter((a) => matchesFilter(a.id, a.implementsSpec));
     if (filtered.length === 0) return sec === 'artifacts' ? '## Artifacts\n(none)' : '';
@@ -613,8 +725,13 @@ export function formatInspectReport(
       }
       if (a.retracted) flags.push('RETRACTED');
       if (a.supersededBy.length > 0) flags.push(`superseded->${a.supersededBy.join(',')}`);
+      if (a.supersedes.length > 0) flags.push(`supersedes<-${a.supersedes.join(',')}`);
       const flagStr = flags.length ? ` [${flags.join(', ')}]` : '';
       lines.push(`- \`${a.id}\` (${a.implementsStr}, by ${a.author})${flagStr}`);
+    }
+    if (sec === 'artifacts' && (artFilter || specFilter)) {
+      const lineageBlocks = filtered.map((a) => formatSingleArtifactLineage(a));
+      return truncateBlock([lines.join('\n'), ...lineageBlocks].join('\n\n'), secBudget);
     }
     return truncateBlock(lines.join('\n'), secBudget);
   };
@@ -636,6 +753,7 @@ export function formatInspectReport(
   const title = `# egg-mind Inspect${filterBits.length ? ` (${filterBits.join(', ')})` : ''}`;
 
   const order = [
+    ...(artFilter ? [['lineage', renderLineage]] : []),
     ['rejections', renderRejections],
     ['slas', renderSlas],
     ['flaws', renderFlaws],

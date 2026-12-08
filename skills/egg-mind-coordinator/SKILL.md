@@ -1,11 +1,11 @@
 ---
 name: egg-mind-coordinator
-description: Orchestrate egg-mind v0.6.2 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, base worktree handoffs, and wait_for any fan-out.
+description: Orchestrate egg-mind v0.6.3 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, base worktree handoffs, and wait_for any fan-out.
 ---
 
 # Egg-Mind Swarm Coordinator
 
-Orchestrate research, staged leaf builds, independent audits, and choice settlement using `egg-mind` v0.6.2 and `subzero`.
+Orchestrate research, staged leaf builds, independent audits, and choice settlement using `egg-mind` v0.6.3 and `subzero`.
 
 ## Core Invariants
 
@@ -35,7 +35,7 @@ Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `best_of`
 ### 3. Register Staged Contenders (`egg_add_contender`)
 Decompose every `best_of` contender into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf):
 - Put shared test harnesses and fixtures in `shared_deps` (e.g. `shared_deps: ["mock_fleet"]`) so congruence closure proves them once across all contenders.
-- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]`.
+- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric).
 - If a leaf proves oversized mid-run (`> 400 LOC` or `> 4` files), split it cleanly via `egg_decompose` before building.
 
 ```jsonc
@@ -44,7 +44,7 @@ egg_add_contender({
   approach_id: "queue_aware",
   shared_deps: ["mock_fleet"],
   stages: [{ name: "qa_telemetry", dom: "FleetEnv", cod: "Telemetry" }, { name: "qa_router", dom: "Telemetry", cod: "Router" }],
-  sla_checks: [{ metric: "p95_ms", op: "lt", value: 25 }, { metric: "speedup", op: "ge", value: 1.25 }]
+  sla_checks: [{ metric: "p95_ms", op: "lt", value: 25 }, { metric: "timeout_rate_pct", op: "le", value: 0 }, { metric: "speedup", op: "ge", value: 1.25 }]
 })
 ```
 
@@ -58,13 +58,14 @@ Before trusting benchmark numbers from any synthetic harness (`kind: "harness"`)
 - **Stable `key` for deduplication:** Always pass a deterministic `key` (e.g. `explore:<topic>`, `leaf:<spec>`, `critic:<art_id>`, `integrate:<approach>`) so duplicate dispatches attach to the active task instead of spawning redundant workers.
 - **Keep leases synced:** Call `egg_lease({ action: "assign", worker_id, target: "<handle>" })` before dispatching, and pass the exact same `meta: { worker_id, cap_on_fail: "true" }` in `subagent(...)`. `subzero:turn-settled` releases the lease automatically at zero tokens.
 - **Fan out with `subzero_await(..., wait_for: "any")`:** Launch independent workers asynchronously, then call `subzero_await({ tasks: [...], wait_for: "any" })`. React to whichever finishes first (e.g., immediately launch `critic` with `priority: "high"` on a submitted leaf) instead of polling in a loop; remaining tasks deliver completion notices when they settle.
+- **NEVER tell a worktree `builder` to `"Work on main directly"`:** Builders always commit inside their isolated worktree; the coordinator merges proven branches with `git merge --no-ff`.
 - **Hand off WIP or revise with `base`:** When a builder nears context limits or needs a fresh-context critic revision, spawn a new worktree task with `base: "<prev_task_id>"` (or a git ref/commit) rather than hand-merging WIP into `main` or rescuing commits manually under `.agents/subzero/worktrees/`. The base task must be settled first; `base` implies a worktree.
 
 ### 6. Disqualify, Settle, Merge & Integrate (`egg_close`)
 - **Disqualify flawed contenders:** Call `egg_close({ action: "cap_branch", target: "contender:<choice>:<approach>" })` (and `egg_observe({ action: "flag_flaw", ... })` when tainting an artifact or metric facet).
 - **Retract accidental bad submissions:** Use `egg_observe({ action: "retract", art_id, reason })` to clear `[sig-mismatch]` hazards cleanly and restore the leaf handle.
 - **Settle choices:** Once contenders are audited and scored via `eval_perf`, call `egg_close({ action: "close_choice", choice: "<choice>" })` to bind the winning slot.
-- **Merge winning branches & clean up:** Merge winning `subzero/<task_id>` branches cleanly in git, then remove merged worktrees with `subzero_discard({ task: "<task_id>" })`.
+- **Merge winning branches & clean up:** Merge proven `subzero/<task_id>` branches cleanly with `git merge --no-ff`, then remove merged worktrees with `subzero_discard({ task: "<task_id>" })`.
 - **Integrate `want_dep`:** Dispatch a builder to integrate the downstream `want_dep` target against the winning slot, verify with `critic`, then close the HTN (`egg_close({ action: "close_htn", htn_id })`).
 - **Pivot to a new cycle:** Use `egg_plan_workflow({ plan_id: "cycle_2", supersedes_plan_id: "cycle_1", steps: [...] })` to prune prior-cycle handles cleanly.
 

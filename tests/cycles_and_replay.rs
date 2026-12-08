@@ -30,6 +30,11 @@ const Q_FLEET_300_PATH: &str = concat!(
     "/tests/fixtures/q_fleet_300.jsonl"
 );
 
+const Q_FLEET_440_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/q_fleet_440.jsonl"
+);
+
 fn spec(name: &str) -> TermExpr {
     TermExpr::SpecAtom(name.to_string())
 }
@@ -1173,4 +1178,251 @@ fn replay_q_fleet_300_prefixes_v62_fixes() {
 
     assert_eq!(galois_violations, 0, "Galois soundness violations must be 0");
     assert!(max_rendered_chars <= 1500, "max rendered chars must be <= 1500");
+}
+
+fn rewrite_pred_lt_zero_to_le(pred: &Pred) -> Pred {
+    match pred {
+        Pred::Lt(m, v) if m == "timeout_rate_pct" && *v == 0.0 => Pred::Le(m.clone(), *v),
+        Pred::And(a, b) => Pred::And(
+            Box::new(rewrite_pred_lt_zero_to_le(a)),
+            Box::new(rewrite_pred_lt_zero_to_le(b)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn rewrite_goal_lt_zero_to_le(goal: &UnifiedGoal) -> UnifiedGoal {
+    match goal {
+        UnifiedGoal::RequireTerm { term, tag, pred } => UnifiedGoal::RequireTerm {
+            term: term.clone(),
+            tag: tag.clone(),
+            pred: rewrite_pred_lt_zero_to_le(pred),
+        },
+        UnifiedGoal::And(a, b) => UnifiedGoal::And(
+            Box::new(rewrite_goal_lt_zero_to_le(a)),
+            Box::new(rewrite_goal_lt_zero_to_le(b)),
+        ),
+        UnifiedGoal::Or(a, b) => UnifiedGoal::Or(
+            Box::new(rewrite_goal_lt_zero_to_le(a)),
+            Box::new(rewrite_goal_lt_zero_to_le(b)),
+        ),
+        UnifiedGoal::Fallback(a, b) => UnifiedGoal::Fallback(
+            Box::new(rewrite_goal_lt_zero_to_le(a)),
+            Box::new(rewrite_goal_lt_zero_to_le(b)),
+        ),
+        UnifiedGoal::Then(a, b) => UnifiedGoal::Then(
+            Box::new(rewrite_goal_lt_zero_to_le(a)),
+            Box::new(rewrite_goal_lt_zero_to_le(b)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn rewrite_event_lt_zero_to_le(ev: &EggEvent) -> EggEvent {
+    match ev {
+        EggEvent::V4 { inner } => {
+            let new_inner = match inner {
+                UnifiedEvent::AddRefinement {
+                    htn_id,
+                    plan_id,
+                    subgoal,
+                    support_art,
+                } => UnifiedEvent::AddRefinement {
+                    htn_id: htn_id.clone(),
+                    plan_id: plan_id.clone(),
+                    subgoal: rewrite_goal_lt_zero_to_le(subgoal),
+                    support_art: support_art.clone(),
+                },
+                UnifiedEvent::AddCandidate {
+                    choice,
+                    approach_id,
+                    subgoal,
+                    target_tag,
+                    support_art,
+                } => UnifiedEvent::AddCandidate {
+                    choice: choice.clone(),
+                    approach_id: approach_id.clone(),
+                    subgoal: rewrite_goal_lt_zero_to_le(subgoal),
+                    target_tag: target_tag.clone(),
+                    support_art: support_art.clone(),
+                },
+                UnifiedEvent::CapBranch { goal } => UnifiedEvent::CapBranch {
+                    goal: rewrite_goal_lt_zero_to_le(goal),
+                },
+                UnifiedEvent::UncapBranch { goal } => UnifiedEvent::UncapBranch {
+                    goal: rewrite_goal_lt_zero_to_le(goal),
+                },
+                UnifiedEvent::AssignWorker { worker_id, goal } => UnifiedEvent::AssignWorker {
+                    worker_id: worker_id.clone(),
+                    goal: rewrite_goal_lt_zero_to_le(goal),
+                },
+                other => other.clone(),
+            };
+            EggEvent::V4 { inner: new_inner }
+        }
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn replay_q_fleet_440_prefixes_and_pred_le_counterfactual() {
+    use egg_mind::RootStatus;
+
+    let state_path = Path::new(Q_FLEET_440_PATH);
+    assert!(
+        state_path.exists(),
+        "portable fixture missing: {Q_FLEET_440_PATH}"
+    );
+
+    // Ensure `load_jsonl` remains 100% backward-compatible with historical logs containing malformed art_id lines
+    let loaded = EggMind::load_jsonl(state_path)
+        .expect("load_jsonl must load historical q_fleet_440.jsonl cleanly");
+    assert_eq!(loaded.base.root_idea, "q_fleet_litellm_router");
+
+    let raw = std::fs::read_to_string(state_path).expect("read q_fleet_440.jsonl");
+    let events: Vec<EggEvent> = raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(idx, l)| parse_egg_line(l.trim(), idx).expect("parse event"))
+        .collect();
+    assert_eq!(events.len(), 440, "expected 440 events in q_fleet_440.jsonl");
+
+    let mut galois_violations = 0usize;
+    let mut max_rendered_chars = 0usize;
+    let mut stale_merge_ready_count = 0usize;
+    let mut sentinel_leaks = 0usize;
+    let mut truncated_prefixes = 0usize;
+    let mut non_truncated_prefixes = 0usize;
+
+    let mut mem: Option<EggMind> = None;
+
+    for (idx0, ev) in events.iter().enumerate() {
+        let k = idx0 + 1;
+        match ev {
+            EggEvent::V4 {
+                inner: UnifiedEvent::Init { root_idea },
+            } => {
+                mem = Some(EggMind::new(root_idea.clone()));
+            }
+            other => {
+                mem.as_mut()
+                    .expect("Init must be first")
+                    .apply(other.clone())
+                    .unwrap_or_else(|e| panic!("apply failed at prefix k={k} (idx0={idx0}): {e}"));
+            }
+        }
+
+        // Enforces $DONE != $DEAD on every single prefix!
+        let snap = mem
+            .as_ref()
+            .unwrap()
+            .tick()
+            .unwrap_or_else(|e| panic!("tick failed at prefix k={k} (idx0={idx0}): {e}"));
+        let (rendered, rendered_mask) = snap.render_compact(1500);
+        let char_len = rendered.chars().count();
+        if char_len > max_rendered_chars {
+            max_rendered_chars = char_len;
+        }
+        assert!(
+            char_len <= 1500 && rendered.len() <= 1500,
+            "prefix k={k} exceeded 1500 chars: chars={char_len}, bytes={}",
+            rendered.len()
+        );
+        if rendered.contains("1000000000") {
+            sentinel_leaks += 1;
+        }
+        for (a, b) in &snap.merge_ready {
+            if snap.stale_artifacts.contains(a)
+                || snap.stale_artifacts.contains(b)
+                || snap.tainted_all.contains(a)
+                || snap.tainted_all.contains(b)
+            {
+                stale_merge_ready_count += 1;
+            }
+        }
+
+        if rendered.ends_with("…(truncated)") {
+            truncated_prefixes += 1;
+        } else {
+            non_truncated_prefixes += 1;
+        }
+
+        if (rendered_mask & snap.session_hazards) != snap.session_hazards {
+            galois_violations += 1;
+        }
+
+        if idx0 == 439 {
+            assert!(
+                snap.blocked_choices.contains("fleet_arch"),
+                "k=440: expected fleet_arch blocked under original Lt(timeout_rate_pct, 0.0)"
+            );
+            let details = snap
+                .blocked_choice_details
+                .get("fleet_arch")
+                .expect("k=440: expected blocked_choice_details for fleet_arch");
+            assert!(
+                details.iter().any(|d| d.contains("Lt(timeout_rate_pct")),
+                "k=440: expected exact failing predicate Lt(timeout_rate_pct in blocked_choice_details, got: {details:?}"
+            );
+            assert!(
+                rendered.contains("Lt(timeout_rate_pct"),
+                "k=440: expected Lt(timeout_rate_pct in render_compact(1500):\n{rendered}"
+            );
+            eprintln!("[k=440 final snapshot]\n{rendered}");
+        }
+    }
+
+    eprintln!(
+        "\n=== q_fleet_440 440-Prefix Replay Summary ===\n\
+         - Total prefixes tested       : {}\n\
+         - Galois soundness violations : {}\n\
+         - Stale merge_ready count     : {}\n\
+         - 1e9 sentinel leaks          : {}\n\
+         - Max rendered char length    : {} (budget 1500)\n\
+         - Truncated prefixes          : {}\n\
+         - Non-truncated prefixes      : {}",
+        events.len(),
+        galois_violations,
+        stale_merge_ready_count,
+        sentinel_leaks,
+        max_rendered_chars,
+        truncated_prefixes,
+        non_truncated_prefixes
+    );
+
+    assert_eq!(galois_violations, 0, "Galois soundness violations must be 0");
+    assert_eq!(stale_merge_ready_count, 0, "stale merge_ready count must be 0");
+    assert_eq!(sentinel_leaks, 0, "1e9 sentinel leaks must be 0");
+    assert!(max_rendered_chars <= 1500, "max rendered chars must be <= 1500");
+
+    // Counterfactual replay: replace Pred::Lt("timeout_rate_pct", 0.0) with Pred::Le("timeout_rate_pct", 0.0)
+    let cf_events: Vec<EggEvent> = events.iter().map(rewrite_event_lt_zero_to_le).collect();
+    let cf_mem = build_memory_from_events(&cf_events).expect("build counterfactual memory");
+    let cf_snap = cf_mem.tick().expect("counterfactual tick");
+    assert_eq!(
+        cf_snap.root_status,
+        RootStatus::Done,
+        "counterfactual replay with Pred::Le must settle root_status == Done, got {:?}, blocked={:?}, details={:?}, proto_errors={:?}",
+        cf_snap.root_status,
+        cf_snap.blocked_choices,
+        cf_snap.blocked_choice_details,
+        cf_snap.proto_errors
+    );
+    assert_eq!(
+        cf_snap.selected_winners.get("best_router"),
+        Some(&"sidecar_proxy_r2".to_string()),
+        "counterfactual replay must select sidecar_proxy_r2 as best_router, got {:?}",
+        cf_snap.selected_winners
+    );
+    assert_eq!(
+        cf_snap.session_hazards, 0,
+        "counterfactual replay must have 0 session_hazards, got {:#08b}",
+        cf_snap.session_hazards
+    );
+    assert!(
+        cf_snap.proto_errors.is_empty(),
+        "counterfactual replay must have 0 proto_errors, got {:?}",
+        cf_snap.proto_errors
+    );
 }

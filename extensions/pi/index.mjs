@@ -1,5 +1,5 @@
 /**
- * egg-mind Pi Extension (`egg-mind-pi` v0.6.2)
+ * egg-mind Pi Extension (`egg-mind-pi` v0.6.3)
  *
  * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
  *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`).
@@ -13,7 +13,7 @@
  *  - Works both standalone (single Pi agent) and integrated with `subzero` v0.2+ (`subzero:turn-settled` event bus).
  */
 
-import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   MAX_REJECT_FEEDBACK_CHARS,
@@ -27,6 +27,7 @@ import {
   reqStr,
   stripSpecPrefix,
   validateAndBuildComposite,
+  validateArtId,
   validateMetricName,
 } from './lib/dsl.mjs';
 import {
@@ -89,38 +90,93 @@ export {
   parseTy,
   resolveEggBin,
   validateAndBuildComposite,
+  validateArtId,
   validateMetricName,
 };
 
 const SETTLE_CHANNEL = 'subzero:turn-settled';
+const REPO_FILE_EXT_RE = /\.(?:md|py|ts|tsx|js|jsx|mjs|cjs|json|yaml|yml|txt|csv|rs|toml|sh)$/i;
+
+function looksLikeRepoFilePath(s) {
+  return s.includes('/') || s.includes('\\') || REPO_FILE_EXT_RE.test(s);
+}
+
+function allocateUniqueRejectionPath(root, safeArtId, suffixTag = '') {
+  const baseName = `${safeArtId}${suffixTag}`;
+  let candidate = `.egg-memory/rejections/${baseName}.md`;
+  let idx = 2;
+  while (existsSync(path.join(root, candidate))) {
+    candidate = `.egg-memory/rejections/${baseName}_${idx}.md`;
+    idx += 1;
+  }
+  return candidate;
+}
 
 function spillFeedbackToDisk(root, { artId, rawText, fallbackText, heading, customReportPath, suffixTag = '' }) {
   const raw = rawText === undefined || rawText === null ? fallbackText : String(rawText);
   const norm = raw.replace(/\s+/g, ' ').trim() || fallbackText;
-  if (norm.length <= MAX_REJECT_FEEDBACK_CHARS) {
+  const hasCustomReport = typeof customReportPath === 'string' && customReportPath.trim().length > 0;
+  const customTrimmed = hasCustomReport ? customReportPath.trim() : '';
+
+  const absRoot = path.resolve(root);
+  const absMemDir = path.resolve(root, '.egg-memory');
+  const absCustom = hasCustomReport ? path.resolve(root, customTrimmed) : '';
+  const relFromMem = hasCustomReport ? path.relative(absMemDir, absCustom) : '';
+  const isInsideMem =
+    hasCustomReport && (relFromMem === '' || (!relFromMem.startsWith('..') && !path.isAbsolute(relFromMem)));
+  const relFromRoot = hasCustomReport ? path.relative(absRoot, absCustom) : '';
+  const isInsideRoot =
+    hasCustomReport && (relFromRoot === '' || (!relFromRoot.startsWith('..') && !path.isAbsolute(relFromRoot)));
+
+  if (norm.length <= MAX_REJECT_FEEDBACK_CHARS && !(hasCustomReport && !isInsideRoot)) {
     return norm;
   }
+
   const safeArtId = artId.replace(/[^A-Za-z0-9_.-]/g, '_');
-  const hasCustomReport = typeof customReportPath === 'string' && customReportPath.trim().length > 0;
   let reportRef;
-  if (hasCustomReport) {
-    reportRef = customReportPath.trim();
-  } else {
-    const baseName = `${safeArtId}${suffixTag}`;
-    let candidate = `.egg-memory/rejections/${baseName}.md`;
-    let idx = 2;
-    while (existsSync(path.join(root, candidate))) {
-      candidate = `.egg-memory/rejections/${baseName}_${idx}.md`;
-      idx += 1;
+
+  if (hasCustomReport && isInsideMem) {
+    reportRef = customTrimmed;
+    if (!existsSync(absCustom)) {
+      mkdirSync(path.dirname(absCustom), { recursive: true });
+      writeFileSync(absCustom, `# ${heading}: ${artId}\n\n${raw}\n`, 'utf8');
     }
-    reportRef = candidate;
+  } else if (hasCustomReport && isInsideRoot && existsSync(absCustom)) {
+    reportRef = customTrimmed;
+    const durableRel = allocateUniqueRejectionPath(root, safeArtId, suffixTag);
+    const durableAbs = path.join(root, durableRel);
+    mkdirSync(path.dirname(durableAbs), { recursive: true });
+    let extra = '';
+    try {
+      const existingText = readFileSync(absCustom, 'utf8').trim();
+      if (existingText) extra = `\n\n---\nSource (${customTrimmed}):\n\n${existingText}\n`;
+    } catch {
+      /* ignore */
+    }
+    writeFileSync(durableAbs, `# ${heading}: ${artId}\n\n${raw}${extra}\n`, 'utf8');
+  } else {
+    const durableRel = allocateUniqueRejectionPath(root, safeArtId, suffixTag);
+    const durableAbs = path.join(root, durableRel);
+    mkdirSync(path.dirname(durableAbs), { recursive: true });
+    let content = `# ${heading}: ${artId}\n\n${raw}\n`;
+    if (hasCustomReport && existsSync(absCustom)) {
+      try {
+        const extText = readFileSync(absCustom, 'utf8').trim();
+        if (extText) {
+          content = `# ${heading}: ${artId}\n\n${raw}\n\n---\nOriginal report (${customTrimmed}):\n\n${extText}\n`;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    writeFileSync(durableAbs, content, 'utf8');
+    reportRef = durableRel;
   }
-  const diskPath = path.isAbsolute(reportRef) ? reportRef : path.join(root, reportRef);
-  if (!(hasCustomReport && existsSync(diskPath))) {
-    mkdirSync(path.dirname(diskPath), { recursive: true });
-    writeFileSync(diskPath, `# ${heading}: ${artId}\n\n${raw}\n`, 'utf8');
-  }
+
   const suffix = ` [${reportRef}]`;
+  if (norm.length + suffix.length <= MAX_REJECT_FEEDBACK_CHARS) {
+    return `${norm}${suffix}`;
+  }
   const maxSummary = MAX_REJECT_FEEDBACK_CHARS - suffix.length;
   if (maxSummary >= 10) {
     return norm.slice(0, maxSummary - 1).trimEnd() + '…' + suffix;
@@ -132,9 +188,13 @@ export default function registerEggMemory(pi) {
   let cwd = process.cwd();
   let pendingSettle = Promise.resolve();
   let pendingCompactCard = null;
+  let invariantsInjectedThisTurn = false;
+  let pendingInitInvariants = false;
 
   pi.on?.('session_start', (_ev, ctx) => {
     if (ctx?.cwd) cwd = ctx.cwd;
+    invariantsInjectedThisTurn = false;
+    pendingInitInvariants = false;
   });
 
   pi.on?.('session_compact', async (event, ctx) => {
@@ -144,6 +204,7 @@ export default function registerEggMemory(pi) {
       if (process.env.EGG_DISABLE_COMPACT_CARD === '1' || !hasState(root)) return;
       const reason = event?.reason || 'compact';
       if (ctx?.isIdle?.() && typeof pi.sendMessage === 'function') {
+        pendingInitInvariants = false;
         const card = await buildCompactionStateCard(root, reason);
         try {
           pi.sendMessage(
@@ -170,30 +231,48 @@ export default function registerEggMemory(pi) {
     }
   });
 
-  // Turn-0 compaction state card delivery: runs right before the next LLM call in-flight.
+  // Turn-0 compaction state card & post-egg_init coordinator invariant delivery: runs right before the next LLM call in-flight.
   pi.on?.('context', async (event, ctx) => {
     try {
       if (trustedChildTaskId()) return undefined;
+      const root = resolveRoot(ctx, cwd);
+      const appended = [];
+
+      if (pendingInitInvariants) {
+        pendingInitInvariants = false;
+        if (process.env.EGG_DISABLE_PROMPT_INJECT !== '1' && hasState(root)) {
+          invariantsInjectedThisTurn = true;
+          appended.push({
+            role: 'custom',
+            customType: 'egg-memory:invariants',
+            content: [{ type: 'text', text: buildRoleInvariants('coordinator') }],
+            display: false,
+            timestamp: Date.now(),
+          });
+        }
+      }
+
       if (process.env.EGG_DISABLE_COMPACT_CARD === '1') {
         pendingCompactCard = null;
-        return undefined;
+      } else if (pendingCompactCard) {
+        const { reason } = pendingCompactCard;
+        pendingCompactCard = null;
+        if (hasState(root)) {
+          const card = await buildCompactionStateCard(root, reason);
+          appended.push({
+            role: 'custom',
+            customType: 'egg-memory:state-card',
+            content: [{ type: 'text', text: card }],
+            display: false,
+            details: { reason },
+            timestamp: Date.now(),
+          });
+        }
       }
-      if (!pendingCompactCard) return undefined;
-      const { reason } = pendingCompactCard;
-      pendingCompactCard = null;
-      const root = resolveRoot(ctx, cwd);
-      if (!hasState(root)) return undefined;
-      const card = await buildCompactionStateCard(root, reason);
-      const cardMsg = {
-        role: 'custom',
-        customType: 'egg-memory:state-card',
-        content: [{ type: 'text', text: card }],
-        display: false,
-        details: { reason },
-        timestamp: Date.now(),
-      };
+
+      if (appended.length === 0) return undefined;
       return {
-        messages: [...(Array.isArray(event?.messages) ? event.messages : []), cardMsg],
+        messages: [...(Array.isArray(event?.messages) ? event.messages : []), ...appended],
       };
     } catch {
       return undefined;
@@ -202,6 +281,8 @@ export default function registerEggMemory(pi) {
 
   pi.on?.('before_agent_start', async (event, ctx) => {
     try {
+      invariantsInjectedThisTurn = false;
+      pendingInitInvariants = false;
       const root = resolveRoot(ctx, cwd);
       const isChild = Boolean(trustedChildTaskId());
       const stateExists = hasState(root);
@@ -219,6 +300,7 @@ export default function registerEggMemory(pi) {
         const invariants = buildRoleInvariants(role);
         const basePrompt = typeof event?.systemPrompt === 'string' ? event.systemPrompt : '';
         out.systemPrompt = basePrompt ? `${basePrompt}\n\n${invariants}` : invariants;
+        invariantsInjectedThisTurn = true;
       }
 
       // Fallback delivery of post-compaction state card if the host did not fire `context`.
@@ -430,6 +512,13 @@ export default function registerEggMemory(pi) {
         clearSidecars(root);
         await runEgg(root, ['init', rootIdea]);
         await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+        if (
+          !trustedChildTaskId() &&
+          !invariantsInjectedThisTurn &&
+          process.env.EGG_DISABLE_PROMPT_INJECT !== '1'
+        ) {
+          pendingInitInvariants = true;
+        }
         return ok(await nextStepWithHandles(root));
       } catch (err) {
         return fail(err);
@@ -478,7 +567,7 @@ export default function registerEggMemory(pi) {
               dir: { type: 'string', enum: ['max', 'min'], description: 'For best_of: max or min (default: "max").' },
               term: { type: 'string', description: 'For refine/require/want_dep: Term DSL like "spec:integrated".' },
               tag: { type: 'string', description: 'For require: yield tag (optional).' },
-              op: { type: 'string', enum: ['ge', 'lt'], description: 'For require: "ge" or "lt" (default: "ge").' },
+              op: { type: 'string', enum: ['ge', 'le', 'lt'], description: 'For require: "ge", "le" (inclusive upper bound, e.g. timeout_rate_pct <= 0.0), or "lt" (default: "ge").' },
               value: { type: 'number', description: 'For require: threshold number.' },
               claim: { type: 'string', description: 'For gate: hypothesis claim.' },
               scope: { type: 'string', description: 'For gate: scope (default: "global").' },
@@ -551,10 +640,14 @@ export default function registerEggMemory(pi) {
           } else if (st.kind === 'require') {
             const termStr = reqStr(st, 'term', lbl);
             const metric = validateMetricName(st.metric, lbl);
-            const op = (st.op || 'ge').toLowerCase();
+            const op = String(st.op || 'ge').trim().toLowerCase();
             const val = Number(st.value);
             if (!Number.isFinite(val)) throw new Error(`${lbl}: value must be a finite number`);
-            const pred = op === 'lt' ? { Lt: [metric, val] } : { Ge: [metric, val] };
+            let pred;
+            if (op === 'ge' || op === '>=' || op === 'gte') pred = { Ge: [metric, val] };
+            else if (op === 'le' || op === '<=' || op === 'lte') pred = { Le: [metric, val] };
+            else if (op === 'lt' || op === '<') pred = { Lt: [metric, val] };
+            else throw new Error(`${lbl}: op must be "ge", "le", or "lt", got "${st.op}"`);
             const tag = (st.tag && st.tag.trim()) || termStr.replace(/[^A-Za-z0-9_]/g, '_');
             goal = { RequireTerm: { term: parseTermExpr(termStr), tag, pred } };
             newHandles.push([`require:${tag}`, { goal, implements: termStr, tag, plan_id: planId }]);
@@ -670,12 +763,13 @@ export default function registerEggMemory(pi) {
         },
         sla_checks: {
           type: 'array',
-          description: 'Required hard predicates this contender must satisfy (e.g. [{metric:"tests_passed", op:"ge", value:1}]).',
+          description:
+            'Required hard predicates this contender must satisfy: [{metric, op: "ge"|"le"|"lt", value}]. Prefer "le" (<=) for inclusive upper bounds like timeout_rate_pct <= 0.0 (e.g. [{metric:"tests_passed", op:"ge", value:1}, {metric:"timeout_rate_pct", op:"le", value:0.0}]).',
           items: {
             type: 'object',
             properties: {
               metric: { type: 'string' },
-              op: { type: 'string', enum: ['ge', 'lt'] },
+              op: { type: 'string', enum: ['ge', 'le', 'lt'] },
               value: { type: 'number' },
             },
             required: ['metric', 'op', 'value'],
@@ -956,7 +1050,7 @@ export default function registerEggMemory(pi) {
         subgoal: {
           type: 'object',
           description:
-            'Advanced Goal descriptor: {kind:"explore",topic} | {kind:"refine",term} | {kind:"require",term,tag,pred:{ge|lt:{metric,value}}} | {kind:"want_dep",term,slot} | {kind:"open_best_of",dir:"max"|"min",metric,slot,choice} | {kind:"then",first,second} | {kind:"fallback",primary,backup}.',
+            'Advanced Goal descriptor: {kind:"explore",topic} | {kind:"refine",term} | {kind:"require",term,tag,pred:{ge|le|lt:{metric,value}}} | {kind:"want_dep",term,slot} | {kind:"open_best_of",dir:"max"|"min",metric,slot,choice} | {kind:"then",first,second} | {kind:"fallback",primary,backup}.',
         },
       },
       required: ['action'],
@@ -1136,11 +1230,16 @@ export default function registerEggMemory(pi) {
         },
         uses: {
           type: 'array',
-          description: 'Optional provenance edges: [{parent, facet}] (default facet "*").',
+          description: 'Optional provenance edges: [{parent, facet?}] or shorthand artifact ID strings (e.g. ["mock_fleet_r1"]; default facet "*"). Must be registered egg-mind artifact IDs, not repo file paths.',
           items: {
-            type: 'object',
-            properties: { parent: { type: 'string' }, facet: { type: 'string' } },
-            required: ['parent'],
+            anyOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: { parent: { type: 'string' }, facet: { type: 'string' } },
+                required: ['parent'],
+              },
+            ],
           },
         },
         perf_metrics: {
@@ -1171,7 +1270,7 @@ export default function registerEggMemory(pi) {
           childAgent ||
           (typeof args.author === 'string' && args.author.trim() ? args.author.trim() : 'coordinator');
         const contentSha = args.content_sha || (childTask ? `task:${childTask}` : 'unspecified');
-        const id = reqStr(args, 'id', 'egg_submit');
+        const id = validateArtId(args.id, 'egg_submit.id');
         if (args.files !== undefined && args.files !== null) {
           if (
             !Array.isArray(args.files) ||
@@ -1215,6 +1314,31 @@ export default function registerEggMemory(pi) {
             if (!cod) cod = parseTy(specSig.cod);
           }
         }
+        const normalizedUses = (args.uses || []).map((u, idx) => {
+          const lbl = `egg_submit.uses[${idx}]`;
+          if (typeof u === 'string') {
+            const trimmed = u.trim();
+            if (looksLikeRepoFilePath(trimmed)) {
+              throw new Error(
+                `${lbl}: uses expects registered egg-mind artifact IDs (e.g. "mock_fleet_r1"), not repo file paths like "${u}"`
+              );
+            }
+            const parent = validateArtId(u, lbl);
+            return [parent.trim(), '*'];
+          }
+          if (u && typeof u === 'object') {
+            const rawParent = u.parent;
+            if (typeof rawParent === 'string' && looksLikeRepoFilePath(rawParent.trim())) {
+              throw new Error(
+                `${lbl}.parent: uses expects registered egg-mind artifact IDs (e.g. "mock_fleet_r1"), not repo file paths like "${rawParent}"`
+              );
+            }
+            const parent = validateArtId(rawParent, `${lbl}.parent`);
+            const facet = typeof u.facet === 'string' && u.facet.trim() ? u.facet.trim() : '*';
+            return [parent, facet];
+          }
+          throw new Error(`${lbl}: expected {parent, facet?} object or registered artifact ID string`);
+        });
         const record = {
           id,
           author,
@@ -1222,7 +1346,7 @@ export default function registerEggMemory(pi) {
           dom,
           cod,
           implements: resolvedImplements,
-          uses: (args.uses || []).map((u) => [u.parent, u.facet || '*']),
+          uses: normalizedUses,
           perf_metrics: (args.perf_metrics || []).map((m, idx) => [
             validateMetricName(m?.metric, `egg_submit.perf_metrics[${idx}]`),
             Number(m.lo),
@@ -1352,8 +1476,8 @@ export default function registerEggMemory(pi) {
         actor: { type: 'string', description: 'Verifier identity (auto-overridden by SUBZERO_AGENT_NAME for pass_critic/pass_both/eval_perf in children).' },
         harness_art: { type: 'string', description: 'Harness artifact ID (default: "ci_harness").' },
         metric: { type: 'string', description: 'Short metric identifier (letters, digits, _, ., - only; max 64 chars).' },
-        lo: { type: 'number' },
-        hi: { type: 'number' },
+        lo: { type: 'number', description: 'Lower bound (or point metric value when hi is omitted) for eval_perf.' },
+        hi: { type: 'number', description: 'Optional upper bound for eval_perf (defaults to lo for point metrics).' },
         notes: { type: 'string', description: 'Optional measurement notes/context (never put prose inside metric).' },
         target: {
           type: 'string',
@@ -1380,8 +1504,11 @@ export default function registerEggMemory(pi) {
       try {
         const root = resolveRoot(ctx, cwd);
         const childAgent = trustedChildAgent();
-        const harness = args.harness_art || 'ci_harness';
-        const artId = reqStr(args, 'art_id', 'egg_verify');
+        const harness =
+          args.harness_art !== undefined && args.harness_art !== null
+            ? validateArtId(args.harness_art, 'egg_verify.harness_art')
+            : 'ci_harness';
+        const artId = validateArtId(args.art_id, 'egg_verify.art_id');
 
         if (args.action === 'pass_both' || args.action === 'pass_critic') {
           const harnesses = readJsonFile(harnessesPath(root), {});
@@ -1477,9 +1604,9 @@ export default function registerEggMemory(pi) {
         } else if (args.action === 'eval_perf') {
           const metric = validateMetricName(args.metric, 'eval_perf');
           const lo = Number(args.lo);
-          const hi = Number(args.hi);
+          const hi = args.hi === undefined || args.hi === null ? lo : Number(args.hi);
           if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
-            throw new Error('eval_perf: lo and hi must be finite numbers');
+            throw new Error('eval_perf: lo (and optional hi) must be finite numbers');
           }
           ev = {
             event: 'RecordEvalPerf',
@@ -1621,8 +1748,8 @@ export default function registerEggMemory(pi) {
         term_a: { type: 'string' },
         term_b: { type: 'string' },
         metric: { type: 'string' },
-        lo: { type: 'number' },
-        hi: { type: 'number' },
+        lo: { type: 'number', description: 'Lower bound (or point metric value when hi is omitted) for eval_perf.' },
+        hi: { type: 'number', description: 'Optional upper bound for eval_perf (defaults to lo for point metrics).' },
         ev_id: { type: 'string' },
         claim: { type: 'string' },
         scope: { type: 'string' },
@@ -1649,15 +1776,34 @@ export default function registerEggMemory(pi) {
         let ev;
         const notes = [];
         switch (args.action) {
-          case 'observe_ext':
+          case 'observe_ext': {
+            let rawTerm = reqStr(args, 'term', 'observe_ext');
+            if (rawTerm.startsWith('leaf:')) {
+              const inner = stripSpecPrefix(rawTerm.slice('leaf:'.length), 'observe_ext.term');
+              rawTerm = `spec:${inner}`;
+            }
+            let parsedTerm;
+            try {
+              parsedTerm = parseTermExpr(rawTerm);
+            } catch (parseErr) {
+              throw new Error(
+                `observe_ext: invalid term "${args.term}" (${parseErr?.message ?? String(parseErr)}). Use "spec:<name>", "leaf:<name>", "compose(...)", or "and(...)".`
+              );
+            }
+            const lo = Number(args.lo);
+            const hi = args.hi === undefined || args.hi === null ? lo : Number(args.hi);
+            if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+              throw new Error('observe_ext: lo and hi must be finite numbers');
+            }
             ev = {
               event: 'ObserveExtInterval',
-              term: parseTermExpr(args.term),
+              term: parsedTerm,
               metric: validateMetricName(args.metric, 'observe_ext'),
-              lo: Number(args.lo),
-              hi: Number(args.hi),
+              lo,
+              hi,
             };
             break;
+          }
           case 'assume_commute':
             ev = { event: 'AssumeCommute', a: parseTermExpr(args.term_a), b: parseTermExpr(args.term_b) };
             break;
@@ -1667,9 +1813,13 @@ export default function registerEggMemory(pi) {
           case 'record_evidence': {
             const claim = reqStr(args, 'claim', 'record_evidence');
             const scope = args.scope || 'global';
+            const explicitArtId =
+              args.art_id !== undefined && args.art_id !== null && args.art_id !== ''
+                ? validateArtId(args.art_id, 'record_evidence.art_id')
+                : undefined;
             const hasTerm = typeof args.term === 'string' && args.term.trim().length > 0;
             const resolved = resolveTargetArtifact(root, {
-              artId: args.art_id,
+              artId: explicitArtId,
               term: args.term,
               allowGlobalFallback: !hasTerm || scope === 'global',
               action: 'record_evidence',
@@ -1689,8 +1839,12 @@ export default function registerEggMemory(pi) {
             break;
           }
           case 'flag_flaw': {
+            const explicitArtId =
+              args.art_id !== undefined && args.art_id !== null && args.art_id !== ''
+                ? validateArtId(args.art_id, 'flag_flaw.art_id')
+                : undefined;
             const resolved = resolveTargetArtifact(root, {
-              artId: args.art_id,
+              artId: explicitArtId,
               term: args.term,
               allowGlobalFallback: false,
               action: 'flag_flaw',
@@ -1716,18 +1870,18 @@ export default function registerEggMemory(pi) {
           }
           case 'supersede': {
             const oldArt =
-              typeof args.old_art === 'string' && args.old_art.trim()
-                ? args.old_art.trim()
-                : reqStr(args, 'old_art_id', 'supersede');
+              args.old_art !== undefined && args.old_art !== null
+                ? validateArtId(args.old_art, 'supersede.old_art')
+                : validateArtId(args.old_art_id, 'supersede.old_art_id');
             const newArt =
-              typeof args.new_art === 'string' && args.new_art.trim()
-                ? args.new_art.trim()
-                : reqStr(args, 'new_art_id', 'supersede');
+              args.new_art !== undefined && args.new_art !== null
+                ? validateArtId(args.new_art, 'supersede.new_art')
+                : validateArtId(args.new_art_id, 'supersede.new_art_id');
             ev = { event: 'SupersedeArtifact', old_art: oldArt, new_art: newArt, breaking: Boolean(args.breaking) };
             break;
           }
           case 'retract': {
-            const artId = reqStr(args, 'art_id', 'retract');
+            const artId = validateArtId(args.art_id, 'retract.art_id');
             ev = {
               event: 'RetractArtifact',
               art_id: artId,

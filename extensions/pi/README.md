@@ -10,13 +10,13 @@ extensions/pi/
 ├── lib/
 │   ├── dsl.mjs                # Input validators, TermExpr/UnifiedGoal builders, composite stage validator
 │   ├── state.mjs              # Workspace root resolution, .egg-memory/ sidecars, JSONL readers, handle pruning & resolution
-│   ├── runner.mjs             # Binary resolution, egg_mind runner, lease resolver, egg_interfaces, egg_inspect & compaction cards
+│   ├── runner.mjs             # Binary resolution, egg_mind runner, lease resolver, egg_interfaces (draft fallback), egg_inspect (lineage) & compaction cards
 │   └── prompts.mjs            # Role-aware cache-stable invariant prompt injection (`coordinator`, `explorer`, `builder`, `critic`)
 ├── examples/
 │   ├── global-subzero.yaml    # Global ~/.agents/subzero.yaml example registering `egg-mind`
 │   └── project-subzero.yaml   # Project .agents/subzero.yaml role-separated swarm config (`require_agent: true` + `skills:`)
 ├── package.json               # Pi package manifest exposing `./index.mjs` and `../../skills`
-└── test.mjs                   # 8 self-contained end-to-end integration test suites
+└── test.mjs                   # 9 self-contained end-to-end integration test suites
 ```
 
 ## Binary Resolution
@@ -67,18 +67,18 @@ Then assign role-separated tools and worker skills per agent in `.agents/subzero
 | Tool | Purpose |
 | :--- | :--- |
 | `egg_init` | Initialize `.egg-memory/state.jsonl` with typed specs and SLAs via atomic `append-batch` |
-| `egg_plan_workflow` | Attach sequential/parallel workflows (`explore`, `parallel_explore`, `best_of`, `refine`, `require`, `want_dep`, `gate`) with optional `supersedes_plan_id` |
-| `egg_add_contender` | Register monolithic or multi-stage Divide-and-Conquer contenders (`shared_deps`, `stages`, `combinator`) |
+| `egg_plan_workflow` | Attach sequential/parallel workflows (`explore`, `parallel_explore`, `best_of`, `refine`, `require` with `ge`/`lt`/`le` (`Pred::Le`), `want_dep`, `gate`) with optional `supersedes_plan_id` |
+| `egg_add_contender` | Register monolithic or multi-stage Divide-and-Conquer contenders (`shared_deps`, `stages`, `combinator`, `sla_checks` supporting `ge`/`lt`/`le` (`Pred::Le`)) |
 | `egg_decompose` | Split any coarse spec into typed leaf stages (`compose` or `and`) mid-run |
 | `egg_plan` | Low-level `define_spec`, `watch`, `set_sla`, `supersede_plan`, `add_refinement`, `add_candidate` |
 | `egg_submit` | Register immutable artifacts with optional `kind`, `topic`, `exports`, `implements`, `uses`, `perf_metrics` |
-| `egg_verify` | Record `pass_mech`, `pass_critic`, `pass_both`, `eval_perf`, or compact `reject` (spills >120 chars to `report_path`) + harness `oracle_verified` gate |
+| `egg_verify` | Record `pass_mech`, `pass_critic`, `pass_both`, `eval_perf` (supports point values where `hi` defaults to `lo`), or compact `reject` (spills >120 chars to `report_path`) + harness `oracle_verified` gate |
 | `egg_observe` | Epistemic updates: `observe_ext`, `assume_commute`, `drop_commute`, `record_evidence`, `flag_flaw`, `supersede`, `retract` |
 | `egg_lease` | Assign or release e-class worker leases using compact handles (`leaf:*`, `explore:*`, `contender:*`, `want_dep:*`) |
 | `egg_close` | Transition `explore_done`, `close_choice`, `close_htn`, `cap_branch`, `uncap_branch` |
 | `egg_next_step` | Saturate e-graph and render a non-starving `<= 1500`-char canonical snapshot with prioritized lease handles |
-| `egg_interfaces` | Query budgeted (`<= 4500`-char, per-entry capped) Proven Interface Map cards matching `spec_name`, `implements`, or `art_id` prefix |
-| `egg_inspect` | Read-only inspection of rejection notes (`.egg-memory/rejections/*.md`), SLA/`eval_perf` ledgers, active flaws, evidence, and artifact registry |
+| `egg_interfaces` | Query budgeted (`<= 4500`-char, per-entry capped) Proven Interface Map cards matching `spec_name`, `implements`, or `art_id` prefix, with automatic draft fallback / `include_unproven` support |
+| `egg_inspect` | Read-only inspection of rejection notes (`.egg-memory/rejections/*.md`), SLA/`eval_perf` ledgers, active flaws, evidence, and full artifact pass/supersede lineage |
 
 ## Lifecycle Hooks & Environment Variables
 
@@ -97,6 +97,9 @@ node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/runner.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/prompts.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/test.mjs
 
-# Run all 8 self-contained test suites
+# Run all 9 self-contained Pi test suites
 npm --prefix /Users/farhoud/Workspace/egg-mind/extensions/pi test
+
+# Run Rust engine & 235/300/440-event replay fixtures (including tests/fixtures/q_fleet_440.jsonl)
+cargo test --release --offline --manifest-path /Users/farhoud/Workspace/egg-mind/Cargo.toml
 ```

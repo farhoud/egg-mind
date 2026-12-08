@@ -5,14 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import registerEggMemory, {
+  buildChecksPred,
   buildGoal,
+  buildPred,
   buildRoleInvariants,
   detectEggRole,
   formatInspectReport,
+  formatInterfacesSection,
   formatSlaBound,
   parseTermExpr,
   parseTy,
   resolveEggBin,
+  validateArtId,
   validateMetricName,
 } from './index.mjs';
 
@@ -1451,7 +1455,7 @@ async function testQFleetReplayHandlesZeroStarvation() {
 // ============================================================================
 async function testV061Fixes() {
   const pkg = JSON.parse(readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.6.2', 'package.json version must be 0.6.2');
+  assert.equal(pkg.version, '0.6.3', 'package.json version must be 0.6.3');
   assert.deepEqual(pkg.pi, { extensions: ['./index.mjs'], skills: ['../../skills'] });
 
   const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v061-'));
@@ -2182,6 +2186,404 @@ async function testV062Features() {
   }
 }
 
+// ============================================================================
+// Suite 9: v0.6.3 Fixes (`Pred::Le` / `<=`, `egg_interfaces` Draft Fallback &
+//          Suffix Stripping, `validateArtId` Hygiene, `egg_submit.uses` Coercion
+//          & Path Guard, `observe_ext` `leaf:` Normalization, Optional `eval_perf`
+//          `hi`, `egg_inspect` Artifact Lineage, Durable `/tmp` Rejection Spills,
+//          Post-`egg_init` Coordinator Invariant Injection via `context` Hook)
+// ============================================================================
+async function testV063Fixes() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v063-'));
+  const extTmpDir = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-ext-report-'));
+
+  try {
+    // 1. [P0] Unit assertions for buildPred & buildChecksPred supporting `le` / `<=` / `lte`
+    assert.deepEqual(buildPred({ le: { metric: 'timeout_rate_pct', value: 0.0 } }), {
+      Le: ['timeout_rate_pct', 0],
+    });
+    assert.deepEqual(buildPred({ metric: 'timeout_rate_pct', op: 'le', value: 0.0 }), {
+      Le: ['timeout_rate_pct', 0],
+    });
+    assert.deepEqual(buildPred({ metric: 'timeout_rate_pct', op: '<=', value: 0.5 }), {
+      Le: ['timeout_rate_pct', 0.5],
+    });
+    assert.deepEqual(buildPred({ metric: 'p95_ms', op: 'lte', value: 25 }), {
+      Le: ['p95_ms', 25],
+    });
+    assert.deepEqual(buildPred({ metric: 'tests_passed', op: '>=', value: 1 }), {
+      Ge: ['tests_passed', 1],
+    });
+    assert.deepEqual(buildPred({ metric: 'err_rate', op: '<', value: 0.01 }), {
+      Lt: ['err_rate', 0.01],
+    });
+    assert.deepEqual(
+      buildChecksPred(
+        [
+          { metric: 'tests_passed', op: 'ge', value: 1 },
+          { metric: 'timeout_rate_pct', op: 'le', value: 0.0 },
+          { metric: 'p99_ms', op: '<=', value: 50 },
+        ],
+        'test'
+      ),
+      {
+        And: [
+          { And: [{ Ge: ['tests_passed', 1] }, { Le: ['timeout_rate_pct', 0] }] },
+          { Le: ['p99_ms', 50] },
+        ],
+      }
+    );
+
+    // 2. [P1] validateArtId unit checks
+    assert.equal(validateArtId('sp_gateway_r1', 'id'), 'sp_gateway_r1');
+    for (const bad of ['', 'sp_gateway_r1\n</parameter', 'art id', 'art\tid', 'art\x00id', 'bad<tag>', 'x>y']) {
+      assert.throws(() => validateArtId(bad, 'art_id'), /Invalid art_id/);
+    }
+
+    const { pi, tools } = makeMockPi();
+    const ctx = { cwd: projectRoot, hasUI: false, isIdle: () => true };
+    pi._handlers.get('session_start')?.({}, ctx);
+
+    // 3. [P2] Post-egg_init coordinator invariant injection (1-user-turn session, zero duplicates)
+    // Turn 1 starts uninitialized -> before_agent_start is silent
+    const preInitStart = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'BASE' }, ctx);
+    assert.equal(preInitStart, undefined, 'before_agent_start must be silent before egg_init');
+
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'v063_platform',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'sp_gateway', dom: 'FleetEnv', cod: 'GatewayOut' },
+      ],
+      slas: [
+        { metric: 'tests_passed', min_lo: 1 },
+        { metric: 'timeout_rate_pct', max_hi: 0.0 },
+      ],
+    });
+
+    // Immediately after egg_init in same user turn, `context` hook injects coordinator invariants ONCE
+    const postInitCtx = await pi._handlers.get('context')?.({ messages: [{ role: 'user', content: 'build it' }] }, ctx);
+    assert.ok(Array.isArray(postInitCtx?.messages) && postInitCtx.messages.length === 2, 'context hook must inject coordinator invariants after egg_init');
+    const invMsg = postInitCtx.messages[1];
+    assert.equal(invMsg.role, 'custom');
+    assert.equal(invMsg.customType, 'egg-memory:invariants');
+    assert.equal(invMsg.display, false);
+    assert.equal(typeof invMsg.timestamp, 'number');
+    assert.match(invMsg.content[0].text, /Coordinator Invariants/);
+
+    // Subsequent context hook in same turn -> ZERO duplicates
+    const postInitCtx2 = await pi._handlers.get('context')?.({ messages: [] }, ctx);
+    assert.equal(postInitCtx2, undefined, 'context hook must NOT duplicate post-egg_init invariants');
+
+    // Already-initialized Turn 2: before_agent_start injects into systemPrompt -> re-running egg_init must NOT queue duplicate context invariants!
+    const turn2Start = await pi._handlers.get('before_agent_start')?.({ systemPrompt: 'BASE2' }, ctx);
+    assert.match(turn2Start?.systemPrompt || '', /Coordinator Invariants/);
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'v063_platform',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'sp_gateway', dom: 'FleetEnv', cod: 'GatewayOut' },
+      ],
+      slas: [
+        { metric: 'tests_passed', min_lo: 1 },
+        { metric: 'timeout_rate_pct', max_hi: 0.0 },
+      ],
+    });
+    const turn2Ctx = await pi._handlers.get('context')?.({ messages: [] }, ctx);
+    assert.equal(turn2Ctx, undefined, 'must NOT inject duplicate context invariants when before_agent_start already injected them');
+
+    // EGG_DISABLE_PROMPT_INJECT=1 suppresses post-egg_init invariant injection
+    process.env.EGG_DISABLE_PROMPT_INJECT = '1';
+    pi._handlers.get('session_start')?.({}, ctx);
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'v063_platform',
+      specs: [
+        { name: 'mock_fleet', dom: 'Unit', cod: 'FleetEnv' },
+        { name: 'sp_gateway', dom: 'FleetEnv', cod: 'GatewayOut' },
+      ],
+      slas: [
+        { metric: 'tests_passed', min_lo: 1 },
+        { metric: 'timeout_rate_pct', max_hi: 0.0 },
+      ],
+    });
+    const disabledInitCtx = await pi._handlers.get('context')?.({ messages: [] }, ctx);
+    delete process.env.EGG_DISABLE_PROMPT_INJECT;
+    assert.equal(disabledInitCtx, undefined, 'EGG_DISABLE_PROMPT_INJECT=1 must suppress post-egg_init invariants');
+
+    // 4. Plan workflow + contender using `op: "le"` (inclusive upper bound timeout_rate_pct <= 0.0)
+    await call(tools, ctx, 'egg_plan_workflow', {
+      plan_id: 'plan_063',
+      steps: [
+        { kind: 'best_of', choice: 'gw_arch', slot: 'best_gw', metric: 'tests_passed', dir: 'max' },
+      ],
+    });
+    const leContenderOut = await call(tools, ctx, 'egg_add_contender', {
+      choice: 'gw_arch',
+      approach_id: 'edge_le',
+      shared_deps: ['mock_fleet'],
+      stages: [{ name: 'sp_gateway', dom: 'FleetEnv', cod: 'GatewayOut' }],
+      sla_checks: [
+        { metric: 'tests_passed', op: 'ge', value: 1 },
+        { metric: 'timeout_rate_pct', op: 'le', value: 0.0 },
+      ],
+    });
+    assert.match(leContenderOut, /contender:gw_arch:edge_le/);
+
+    const readEvents = () =>
+      readFileSync(path.join(projectRoot, '.egg-memory', 'state.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+
+    // Verify Pred::Le was persisted to state.jsonl
+    const addCandEv = readEvents().find((e) => e.event === 'AddCandidate' && e.approach_id === 'edge_le');
+    assert.ok(addCandEv, 'AddCandidate event for edge_le must exist');
+    assert.deepEqual(addCandEv.subgoal?.RequireTerm?.pred, {
+      And: [{ Ge: ['tests_passed', 1] }, { Le: ['timeout_rate_pct', 0] }],
+    });
+
+    // 5. [P1] art_id hygiene across egg_submit, egg_verify, egg_observe
+    const badSubmitId = await callExpectError(tools, ctx, 'egg_submit', {
+      id: 'sp_gateway_r1\n</parameter',
+      implements: 'spec:sp_gateway',
+    });
+    assert.match(badSubmitId, /Invalid egg_submit\.id/);
+
+    const badVerifyArt = await callExpectError(tools, ctx, 'egg_verify', {
+      action: 'pass_mech',
+      art_id: 'sp_gateway_r1\n</parameter',
+    });
+    assert.match(badVerifyArt, /Invalid egg_verify\.art_id/);
+
+    const badVerifyHarness = await callExpectError(tools, ctx, 'egg_verify', {
+      action: 'pass_mech',
+      art_id: 'mock_fleet_r1',
+      harness_art: 'bad harness<1>',
+    });
+    assert.match(badVerifyHarness, /Invalid egg_verify\.harness_art/);
+
+    const badSupersede = await callExpectError(tools, ctx, 'egg_observe', {
+      action: 'supersede',
+      old_art: 'mock_fleet_r1',
+      new_art: 'mock_fleet_r2\n</parameter',
+    });
+    assert.match(badSupersede, /Invalid supersede\.new_art/);
+
+    const badRetract = await callExpectError(tools, ctx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'bad<art>',
+    });
+    assert.match(badRetract, /Invalid retract\.art_id/);
+
+    // 6. [P1] egg_submit.uses string shorthand coercion + repo file-path rejection
+    await call(tools, ctx, 'egg_submit', {
+      id: 'mock_fleet_r1',
+      author: 'builder_fleet',
+      content_sha: 'sha_fleet_1',
+      implements: 'spec:mock_fleet',
+      exports: [
+        { file: 'src/fleet.py', symbols: ['MockFleet'], signature: 'class MockFleet' },
+      ],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'mock_fleet_r1', actor: 'critic' });
+
+    // File path in uses -> clean error with actionable hint!
+    const pathUseErr1 = await callExpectError(tools, ctx, 'egg_submit', {
+      id: 'sp_gateway_bad_use',
+      author: 'builder_gw',
+      implements: 'spec:sp_gateway',
+      uses: ['src/fleet.py'],
+    });
+    assert.match(pathUseErr1, /uses expects registered egg-mind artifact IDs.*not repo file paths like "src\/fleet\.py"/);
+
+    const pathUseErr2 = await callExpectError(tools, ctx, 'egg_submit', {
+      id: 'sp_gateway_bad_use2',
+      author: 'builder_gw',
+      implements: 'spec:sp_gateway',
+      uses: ['README.md'],
+    });
+    assert.match(pathUseErr2, /uses expects registered egg-mind artifact IDs.*not repo file paths like "README\.md"/);
+
+    // Valid string shorthand in uses -> coerced to ["mock_fleet_r1", "*"]!
+    await call(tools, ctx, 'egg_submit', {
+      id: 'sp_gateway_r1',
+      author: 'builder_gw',
+      content_sha: 'sha_gw_1',
+      implements: 'spec:sp_gateway',
+      uses: ['mock_fleet_r1'],
+      exports: [
+        { file: 'src/gateway.py', symbols: ['GatewayServer', 'route_req'], signature: 'route_req(req) -> Resp' },
+      ],
+    });
+    const regGw1 = readEvents().find((e) => e.event === 'RegisterArtifact' && e.record?.id === 'sp_gateway_r1');
+    assert.deepEqual(regGw1?.record?.uses, [['mock_fleet_r1', '*']], 'string shorthand in uses must coerce to [parent, "*"]');
+
+    // 7. [P1] egg_interfaces draft fallback + `_rN` suffix stripping (and compact: true stays strictly proven-only!)
+    // sp_gateway_r1 is currently UNPROVEN (draft).
+    const draftFallbackExact = await call(tools, ctx, 'egg_interfaces', { spec: 'sp_gateway' });
+    assert.match(
+      draftFallbackExact,
+      /^## Proven Interface Map \(spec: sp_gateway — draft fallback: no proven interface yet\)/
+    );
+    assert.match(draftFallbackExact, /sp_gateway_r1.*draft.*src\/gateway\.py.*GatewayServer/);
+
+    // Query with `_r2` / `_r1_2` revision suffix AND `leaf:` prefix still matches via suffix stripping!
+    const draftFallbackSuffix = await call(tools, ctx, 'egg_interfaces', { spec: 'leaf:sp_gateway_r2' });
+    assert.match(
+      draftFallbackSuffix,
+      /^## Proven Interface Map \(spec: sp_gateway_r2 — draft fallback: no proven interface yet\)/
+    );
+    assert.match(draftFallbackSuffix, /sp_gateway_r1/);
+
+    const draftFallbackSubRev = await call(tools, ctx, 'egg_interfaces', { spec: 'sp_gateway_r1_2' });
+    assert.match(draftFallbackSubRev, /sp_gateway_r1/);
+
+    // Compact mode for compaction state card remains strictly proven-only (shows mock_fleet_r1, NOT unproven sp_gateway_r1)
+    const compactIfaces = formatInterfacesSection(projectRoot, { maxChars: 400, compact: true });
+    assert.match(compactIfaces, /mock_fleet_r1/);
+    assert.doesNotMatch(compactIfaces, /sp_gateway_r1/, 'compact state card must stay strictly proven-only');
+
+    // 8. [P1] egg_observe(observe_ext) `leaf:` prefix normalization
+    await call(tools, ctx, 'egg_observe', {
+      action: 'observe_ext',
+      term: 'leaf:sp_gateway',
+      metric: 'p95_ms',
+      lo: 12.5,
+      hi: 12.5,
+    });
+    const obsEv = readEvents().find((e) => e.event === 'ObserveExtInterval' && e.metric === 'p95_ms');
+    assert.deepEqual(obsEv?.term, { SpecAtom: 'sp_gateway' }, 'observe_ext must normalize leaf:<name> -> spec:<name>');
+
+    const badObsTerm = await callExpectError(tools, ctx, 'egg_observe', {
+      action: 'observe_ext',
+      term: 'bare_spec_without_prefix',
+      metric: 'p95_ms',
+      lo: 10,
+      hi: 10,
+    });
+    assert.match(badObsTerm, /spec:<name>/);
+
+    // 9. [P1] egg_verify(eval_perf) optional `hi` defaults to `lo`
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'sp_gateway_r1',
+      metric: 'timeout_rate_pct',
+      lo: 0.0,
+      actor: 'critic',
+    });
+    const evalEv = readEvents().find(
+      (e) => e.event === 'RecordEvalPerf' && e.art_id === 'sp_gateway_r1' && e.metric === 'timeout_rate_pct'
+    );
+    assert.ok(evalEv, 'eval_perf with omitted hi must succeed');
+    assert.equal(evalEv.lo, 0);
+    assert.equal(evalEv.hi, 0, 'omitted hi must default to lo');
+
+    // 10. [P2] Durable `.egg-memory/rejections/` spill when `/tmp/...` report_path is passed (reject AND flag_flaw)
+    const extRejectFile = path.join(extTmpDir, 'critic_gw_reject.md');
+    writeFileSync(extRejectFile, '# Ephemeral Critic Note\n\nConnection pool leaks sockets under 503 storms.\n', 'utf8');
+    const longRejectBody =
+      'Gateway fails burst retry test: connection pool leaks file descriptors when upstream returns 503 for 30s straight and never drains stale keepalive handles.';
+    await call(tools, ctx, 'egg_verify', {
+      action: 'reject',
+      art_id: 'sp_gateway_r1',
+      feedback: longRejectBody,
+      report_path: extRejectFile,
+    });
+    const gwRejEv = readEvents().find((e) => e.event === 'RejectReview' && e.art_id === 'sp_gateway_r1');
+    assert.ok(gwRejEv, 'RejectReview for sp_gateway_r1 must be recorded');
+    const rejPathMatch = gwRejEv.feedback.match(/\[([^\]]+\.md)\]$/);
+    assert.ok(rejPathMatch, `expected durable report path in feedback: ${gwRejEv.feedback}`);
+    assert.ok(
+      rejPathMatch[1].startsWith('.egg-memory/rejections/'),
+      `expected durable .egg-memory/rejections/ path, got ${rejPathMatch[1]}`
+    );
+    const durableRejAbs = path.join(projectRoot, rejPathMatch[1]);
+    assert.ok(existsSync(durableRejAbs), 'durable spill copy must exist inside .egg-memory/rejections/');
+
+    // Also test flag_flaw with external `/tmp/...` report_path
+    const extFlawFile = path.join(extTmpDir, 'critic_gw_flaw.md');
+    writeFileSync(extFlawFile, 'Backpressure watermark ignored on streaming chunks.\n', 'utf8');
+    await call(tools, ctx, 'egg_observe', {
+      action: 'flag_flaw',
+      art_id: 'sp_gateway_r1',
+      facet: 'streaming',
+      reason: 'Streaming backpressure watermark is ignored under slow consumers, causing unbounded memory growth over 2GB.',
+      report_path: extFlawFile,
+    });
+    const gwFlawEv = readEvents().find((e) => e.event === 'FlagFlaw' && e.art_id === 'sp_gateway_r1');
+    assert.ok(gwFlawEv);
+    const flawPathMatch = gwFlawEv.reason.match(/\[([^\]]+\.md)\]$/);
+    assert.ok(flawPathMatch && flawPathMatch[1].startsWith('.egg-memory/rejections/'), 'flag_flaw with /tmp path must spill durably into .egg-memory/rejections/');
+    assert.ok(existsSync(path.join(projectRoot, flawPathMatch[1])));
+
+    // Delete the ephemeral /tmp files -> durable copies inside .egg-memory/rejections/ STILL serve egg_inspect!
+    rmSync(extTmpDir, { recursive: true, force: true });
+    assert.ok(!existsSync(extRejectFile));
+    const inspectAfterTmpGone = await call(tools, ctx, 'egg_inspect', {
+      section: 'rejections',
+      art_id: 'sp_gateway_r1',
+    });
+    assert.match(inspectAfterTmpGone, /connection pool leaks file descriptors/i);
+
+    // 11. [P2] `egg_inspect` artifact lineage (`## Artifact Lineage (<art_id>)`)
+    await call(tools, ctx, 'egg_submit', {
+      id: 'sp_gateway_r2',
+      author: 'builder_gw',
+      content_sha: 'sha_gw_2',
+      implements: 'spec:sp_gateway',
+      uses: ['mock_fleet_r1'],
+    });
+    await call(tools, ctx, 'egg_observe', {
+      action: 'supersede',
+      old_art: 'sp_gateway_r1',
+      new_art: 'sp_gateway_r2',
+      breaking: false,
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'sp_gateway_r2', actor: 'critic' });
+    await call(tools, ctx, 'egg_observe', { action: 'retract', art_id: 'sp_gateway_r1', reason: 'replaced by r2' });
+
+    const lineageAll = await call(tools, ctx, 'egg_inspect', { art_id: 'sp_gateway_r1' });
+    assert.match(lineageAll, /## Artifact Lineage \(sp_gateway_r1\)/);
+    assert.match(lineageAll, /implements `spec:sp_gateway`, author=builder_gw, sha=sha_gw_1/);
+    assert.match(lineageAll, /Eval Perf: timeout_rate_pct=0 PASS/);
+    assert.match(lineageAll, /Flaws \(1\):/);
+    assert.match(lineageAll, /Rejections \(1\):/);
+    assert.match(lineageAll, /superseded_by=sp_gateway_r2/);
+    assert.match(lineageAll, /Retracted: yes \(replaced by r2\)/);
+
+    const lineageArtifactsSec = await call(tools, ctx, 'egg_inspect', {
+      section: 'artifacts',
+      art_id: 'sp_gateway_r2',
+    });
+    assert.match(lineageArtifactsSec, /## Artifact Lineage \(sp_gateway_r2\)/);
+    assert.match(lineageArtifactsSec, /Checks: \[mech\(.*\), critic\(critic\)\]/);
+    assert.match(lineageArtifactsSec, /supersedes=sp_gateway_r1/);
+
+    // 12. [P0] End-to-end Rust `Pred::Le` verification: `timeout_rate_pct <= 0.0` with `lo: 0.0` (hi omitted) closes `gw_arch` cleanly!
+    await call(tools, ctx, 'egg_submit', {
+      id: 'edge_le_int_r1',
+      author: 'builder_int',
+      implements: 'spec:gw_arch__edge_le',
+      uses: ['mock_fleet_r1', 'sp_gateway_r2'],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'edge_le_int_r1', actor: 'critic' });
+    await call(tools, ctx, 'egg_verify', { action: 'eval_perf', art_id: 'edge_le_int_r1', metric: 'tests_passed', lo: 12, actor: 'critic' });
+    await call(tools, ctx, 'egg_verify', { action: 'eval_perf', art_id: 'edge_le_int_r1', metric: 'timeout_rate_pct', lo: 0.0, actor: 'critic' });
+    const sLeWon = await call(tools, ctx, 'egg_close', { action: 'close_choice', choice: 'gw_arch' });
+    assert.match(sLeWon, /"best_gw": "edge_le_int_r1"/, 'Pred::Le (timeout_rate_pct <= 0.0) must satisfy inclusive equality 0.0 <= 0.0');
+    assert.match(sLeWon, /Root status : \*\*Done\*\*/);
+
+    console.log('PASS [Suite 9]: v0.6.3 fixes (Pred::Le, egg_interfaces draft fallback & suffix strip, validateArtId, uses coercion/path guard, observe_ext leaf:, optional eval_perf hi, artifact lineage, durable /tmp spill, post-egg_init context invariants)');
+  } finally {
+    delete process.env.EGG_DISABLE_PROMPT_INJECT;
+    delete process.env.EGG_DISABLE_COMPACT_CARD;
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+    rmSync(extTmpDir, { recursive: true, force: true });
+  }
+}
+
 await testV4Compatibility();
 await testDivideAndConquer();
 await testValidationAndAndCombinator();
@@ -2190,4 +2592,5 @@ await testV6Upgrades();
 await testQFleetReplayHandlesZeroStarvation();
 await testV061Fixes();
 await testV062Features();
+await testV063Fixes();
 console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');

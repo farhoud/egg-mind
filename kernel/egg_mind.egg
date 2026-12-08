@@ -97,6 +97,7 @@
 (datatype Pred
   (Ge String f64)
   (Lt String f64)
+  (Le String f64)
   (PAndPred Pred Pred))
 
 (datatype Goal
@@ -292,6 +293,12 @@
 (rule ((= p (Lt m thresh))
        (= l (perf-lo name m)) (= h (perf-hi name m))
        (<= l h) (< h thresh))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (Le m thresh))
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (<= l h) (<= h thresh))
       ((meets-pred name p))
       :ruleset trust)
 

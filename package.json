@@ -1,6 +1,6 @@
 {
   "name": "egg-mind",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "type": "module",
   "description": "Algebraic e-graph memory Pi package and subzero swarm skills (coordinator, explorer, builder, critic)",

@@ -1,6 +1,6 @@
 {
   "name": "egg-mind-pi",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "type": "module",
   "description": "Modular Pi extension for egg-mind algebraic e-graph memory with Divide-and-Conquer tools, atomic append-batch, active-cycle handle pruning, proven interface maps, read-only inspection, Turn-0 compaction recovery, and subzero swarm integration",
   "main": "index.mjs",
