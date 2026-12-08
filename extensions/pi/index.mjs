@@ -2373,12 +2373,13 @@ export default function registerEggMemory(pi) {
     },
   });
 
-  // Slash command `/egg` for zero-token user inspection, help, init, & reset
+  // Slash command `/egg` for zero-token inspection, seed discovery, kickoff launch, init, & reset
   pi.registerCommand?.('egg', {
-    description: 'Inspect or manage egg-mind memory: /egg [status | help | init <idea> | reset]',
+    description: 'Inspect or run egg-mind: /egg [status | seed [idea/paths] | start [kickoff.md] | help | init <idea> | reset]',
     async handler(rawArgs, ctx) {
       const root = resolveRoot(ctx, cwd);
-      const parts = (rawArgs || '').trim().split(/\s+/).filter(Boolean);
+      const trimmed = (rawArgs || '').trim();
+      const parts = trimmed.split(/\s+/).filter(Boolean);
       const sub = (parts[0] || 'status').toLowerCase();
       const notify = (msg, level = 'info') => {
         if (ctx?.hasUI && typeof ctx?.ui?.notify === 'function') {
@@ -2392,15 +2393,54 @@ export default function registerEggMemory(pi) {
           notify(
             [
               'egg-mind slash command & tools:',
-              '  /egg [status]        Show current egg-mind frontier & lease handles',
-              '  /egg help            Show this usage summary',
-              '  /egg init <idea>     Initialize fresh .egg-memory/state.jsonl',
-              '  /egg reset           Remove .egg-memory/state.jsonl and sidecars',
+              '  /egg [status]            Show current egg-mind frontier & lease handles',
+              '  /egg seed [idea/paths]   Start interactive /skill:egg-mind-seed discovery (-> .agents/egg-mind/)',
+              '  /egg start [path]        Launch coordinator from .agents/egg-mind/kickoff.md (zero copy-paste)',
+              '  /egg help                Show this usage summary',
+              '  /egg init <idea>         Initialize fresh .egg-memory/state.jsonl',
+              '  /egg reset               Remove .egg-memory/state.jsonl and sidecars',
               'Tools: egg_init, egg_plan_workflow, egg_add_contender, egg_decompose, egg_lease,',
               '       egg_submit, egg_verify, egg_observe, egg_close, egg_next_step, egg_interfaces, egg_inspect',
-              'Skill: /skill:egg-mind-coordinator',
+              'Skills: /skill:egg-mind-seed, /skill:egg-mind-coordinator',
             ].join('\n')
           );
+        } else if (sub === 'seed') {
+          if (typeof ctx?.isIdle === 'function' && !ctx.isIdle()) {
+            notify('Wait for the current turn to finish, then run /egg seed again.', 'warning');
+            return;
+          }
+          if (typeof pi.sendUserMessage !== 'function') {
+            notify('This Pi host does not support /egg seed auto-launch — invoke /skill:egg-mind-seed directly.', 'warning');
+            return;
+          }
+          const rest = trimmed.replace(/^seed\b\s*/i, '').trim();
+          const prompt = rest
+            ? `Load /skill:egg-mind-seed and help me turn this into .agents/egg-mind/seed.md and .agents/egg-mind/kickoff.md:\n\n${rest}`
+            : 'Load /skill:egg-mind-seed. Inspect the current workspace (existing docs, plans, code, or datasets) and help me build .agents/egg-mind/seed.md and .agents/egg-mind/kickoff.md.';
+          pi.sendUserMessage(prompt);
+        } else if (sub === 'start') {
+          if (typeof ctx?.isIdle === 'function' && !ctx.isIdle()) {
+            notify('Wait for the current turn to finish, then run /egg start again.', 'warning');
+            return;
+          }
+          const customPath = trimmed.replace(/^start\b\s*/i, '').trim();
+          const kickoffFile = customPath
+            ? (path.isAbsolute(customPath) ? customPath : path.resolve(root, customPath))
+            : path.join(root, '.agents', 'egg-mind', 'kickoff.md');
+          if (!existsSync(kickoffFile)) {
+            notify(`No kickoff prompt found at ${path.relative(root, kickoffFile) || kickoffFile} — run /egg seed first.`, 'warning');
+            return;
+          }
+          const content = readFileSync(kickoffFile, 'utf8').trim();
+          if (!content) {
+            notify(`Kickoff prompt at ${path.relative(root, kickoffFile) || kickoffFile} is empty — run /egg seed first.`, 'warning');
+            return;
+          }
+          if (typeof pi.sendUserMessage !== 'function') {
+            notify(`This Pi host does not support /egg start auto-launch. Kickoff file: ${kickoffFile}`, 'warning');
+            return;
+          }
+          pi.sendUserMessage(content);
         } else if (sub === 'init') {
           const idea = parts[1] || 'project_goal';
           clearSidecars(root);
@@ -2413,7 +2453,7 @@ export default function registerEggMemory(pi) {
           notify('egg-mind cleared (.egg-memory/state.jsonl removed)');
         } else {
           if (!hasState(root)) {
-            notify('egg-mind not initialized — call egg_init or load /skill:egg-mind-coordinator.');
+            notify('egg-mind not initialized — run /egg seed to design a task, or /egg start if .agents/egg-mind/kickoff.md exists.');
             return;
           }
           const snap = await nextStepWithHandles(root, 1500);

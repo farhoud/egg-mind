@@ -1847,7 +1847,7 @@ async function testV062Features() {
     notifications.length = 0;
     await commands.get('egg').handler('', emptyCtx);
     assert.equal(notifications.length, 1);
-    assert.match(notifications[0].msg, /egg-mind not initialized.*egg_init.*egg-mind-coordinator/);
+    assert.match(notifications[0].msg, /egg-mind not initialized.*\/egg seed.*\/egg start/);
 
     notifications.length = 0;
     await commands.get('egg').handler('help', emptyCtx);
@@ -2574,7 +2574,41 @@ async function testV063Fixes() {
     assert.match(sLeWon, /"best_gw": "edge_le_int_r1"/, 'Pred::Le (timeout_rate_pct <= 0.0) must satisfy inclusive equality 0.0 <= 0.0');
     assert.match(sLeWon, /Root status : \*\*Done\*\*/);
 
-    console.log('PASS [Suite 9]: v0.6.3 fixes (Pred::Le, egg_interfaces draft fallback & suffix strip, validateArtId, uses coercion/path guard, observe_ext leaf:, optional eval_perf hi, artifact lineage, durable /tmp spill, post-egg_init context invariants)');
+    // 13. `/egg seed` and `/egg start` zero-copy-paste Pi command flow
+    const sentUserMsgs = [];
+    const cmdNotifies = [];
+    const cmdMockPi = makeMockPi();
+    cmdMockPi.pi.sendUserMessage = (msg) => sentUserMsgs.push(msg);
+    const eggCmd = cmdMockPi.commands.get('egg');
+    assert.ok(eggCmd, '/egg command must be registered');
+    const idleCtx = { cwd: projectRoot, hasUI: true, isIdle: () => true, ui: { notify: (m, l) => cmdNotifies.push({ m, l }) } };
+    const busyCtx = { cwd: projectRoot, hasUI: true, isIdle: () => false, ui: { notify: (m, l) => cmdNotifies.push({ m, l }) } };
+
+    // `/egg start` before kickoff exists warns cleanly
+    await eggCmd.handler('start', idleCtx);
+    assert.equal(sentUserMsgs.length, 0);
+    assert.match(cmdNotifies.at(-1)?.m || '', /No kickoff prompt found.*\/egg seed/);
+
+    // `/egg seed` while busy refuses cleanly
+    await eggCmd.handler('seed docs/requirements.md', busyCtx);
+    assert.equal(sentUserMsgs.length, 0);
+    assert.match(cmdNotifies.at(-1)?.m || '', /Wait for the current turn/);
+
+    // `/egg seed <args>` triggers sendUserMessage with `/skill:egg-mind-seed`
+    await eggCmd.handler('seed check docs/requirements.md', idleCtx);
+    assert.equal(sentUserMsgs.length, 1);
+    assert.match(sentUserMsgs[0], /\/skill:egg-mind-seed/);
+    assert.match(sentUserMsgs[0], /check docs\/requirements\.md/);
+
+    // `/egg start` reads `.agents/egg-mind/kickoff.md` and launches via sendUserMessage
+    const eggAgentsDir = path.join(projectRoot, '.agents', 'egg-mind');
+    mkdirSync(eggAgentsDir, { recursive: true });
+    writeFileSync(path.join(eggAgentsDir, 'kickoff.md'), 'Load `/skill:egg-mind-coordinator` and run cycle_1.\n', 'utf8');
+    await eggCmd.handler('start', idleCtx);
+    assert.equal(sentUserMsgs.length, 2);
+    assert.equal(sentUserMsgs[1], 'Load `/skill:egg-mind-coordinator` and run cycle_1.');
+
+    console.log('PASS [Suite 9]: v0.6.3 fixes (Pred::Le, egg_interfaces draft fallback & suffix strip, validateArtId, uses coercion/path guard, observe_ext leaf:, optional eval_perf hi, artifact lineage, durable /tmp spill, post-egg_init context invariants, /egg seed & /egg start)');
   } finally {
     delete process.env.EGG_DISABLE_PROMPT_INJECT;
     delete process.env.EGG_DISABLE_COMPACT_CARD;

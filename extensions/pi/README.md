@@ -44,7 +44,7 @@ Load the extension directly in Pi:
 pi -e /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
 ```
 
-Use `/egg`, `/egg init <idea>`, or `/egg reset` inside Pi for zero-token status inspection and lifecycle management.
+Use `/egg`, `/egg seed [idea/paths]`, `/egg start`, `/egg init <idea>`, or `/egg reset` inside Pi for interactive seed discovery, zero-copy-paste kickoff, status inspection, and lifecycle management.
 
 ### 3. Multi-Agent Swarm Usage with `subzero`
 
