@@ -98,6 +98,8 @@
   (Ge String f64)
   (Lt String f64)
   (Le String f64)
+  (MinSeeds String i64)
+  (MaxSpread String f64)
   (PAndPred Pred Pred))
 
 (datatype Goal
@@ -109,6 +111,7 @@
   (RequireTerm Term String Pred)           ;; Proven Term + concrete artifact (or winner) meets Pred
   (WantDepTerm Term String)                ;; Proven Term whose implementing artifact uses Slot winner
   (Gate Hyp i64)                           ;; Graded epistemic gate (tier >= k)
+  (ResolveHyp Hyp i64)                     ;; Valid negative / null-result hypothesis resolution (tier >= k)
   (GAnd Goal Goal)                         ;; Parallel conjunction
   (GOr Goal Goal)                          ;; Eager satisficing disjunction
   (Fallback Goal Goal)                     ;; Lazy disjunction (right activates only if left -> $DEAD)
@@ -153,6 +156,10 @@
 (function perf-lo (String String) f64 :merge (max old new))  ;; (art_id, metric) -> lo
 (function perf-hi (String String) f64 :merge (min old new))  ;; (art_id, metric) -> hi
 (relation eval-perf (Artifact String f64 f64 String Artifact)) ;; independent harness-backed perf obs
+;; Plane 8: Multi-seed replicate envelopes & metric roles/noise floors
+(relation rep-envelope (String String f64 f64 i64 i64)) ;; (art_name, metric, lo, hi, rep_count, run_count)
+(relation metric-role (String String))                  ;; (metric, "gold"|"proxy"|"diagnostic")
+(relation metric-noise-floor (String f64))              ;; (metric, noise_floor)
 
 ;; Causal commutation assumptions & localized blame
 (relation assume-commute (Term Term))
@@ -283,6 +290,12 @@
        (set (perf-hi name m) h))
       :ruleset trust)
 
+;; Plane 8: Multi-seed replicate envelopes project conservative [lo, hi] bounds into perf-lo/perf-hi
+(rule ((rep-envelope name m l h _n _r))
+      ((set (perf-lo name m) l)
+       (set (perf-hi name m) h))
+      :ruleset trust)
+
 ;; Multi-objective SLA Pred satisfaction over intensional perf intervals (consistent lo <= hi)
 (rule ((= p (Ge m thresh))
        (= l (perf-lo name m)) (= h (perf-hi name m))
@@ -302,6 +315,18 @@
       ((meets-pred name p))
       :ruleset trust)
 
+(rule ((= p (MinSeeds m min_n))
+       (rep-envelope name m _l _h n _r)
+       (>= n min_n))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (MaxSpread m max_d))
+       (rep-envelope name m l h _n _r)
+       (<= (- h l) max_d))
+      ((meets-pred name p))
+      :ruleset trust)
+
 (rule ((= p (PAndPred p1 p2))
        (meets-pred name p1) (meets-pred name p2))
       ((meets-pred name p))
@@ -317,6 +342,9 @@
 
 ;; Graded epistemic bilattice (Tier >= 2 requires artifact-verified + valid-facet)
 (rule ((= _g (Gate h _k)))
+      ((set (sup-tier h) 0) (set (ref-tier h) 0))
+      :ruleset trust)
+(rule ((= _g (ResolveHyp h _k)))
       ((set (sup-tier h) 0) (set (ref-tier h) 0))
       :ruleset trust)
 (rule ((raw-evidence _id h 1 1 art f) (valid-facet art f))
@@ -631,6 +659,14 @@
 (rule ((= g (Gate h k)) (!= g $DONE) (>= (ref-tier h) k) (< (sup-tier h) k))
       ((union g $DEAD)) :ruleset reduce)
 
+;; Plane 8: Valid negative / null-result hypothesis resolution (Done on clear support OR clear refutation)
+(rule ((= g (ResolveHyp h _k)) (!= g $DEAD) (valid-adjudicated h _o))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (ResolveHyp h k)) (!= g $DEAD) (>= (sup-tier h) k) (< (ref-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (ResolveHyp h k)) (!= g $DEAD) (>= (ref-tier h) k) (< (sup-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+
 ;; Complete Goal combinator laws (guarded against $DONE/$DEAD collapse on capped composites)
 (rule ((= w (GAnd $DONE g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
 (rule ((= w (GAnd g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
@@ -827,6 +863,12 @@
 (rule ((= g (Gate h k)) (active g) (!= g $DONE) (!= g $DEAD)
        (>= (sup-tier h) k) (>= (ref-tier h) k))
       ((frontier-reconcile h k)) :ruleset frontier)
+(rule ((= g (ResolveHyp h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (< (sup-tier h) k) (< (ref-tier h) k) (goal-unleased g))
+      ((frontier-test h k)) :ruleset frontier)
+(rule ((= g (ResolveHyp h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (>= (sup-tier h) k) (>= (ref-tier h) k))
+      ((frontier-reconcile h k)) :ruleset frontier)
 
 ;; Worker liveness, orphans, and canonical e-class lease conflicts
 (rule ((worker-goal w g) (active g) (!= g $DONE) (!= g $DEAD))
@@ -856,6 +898,12 @@
 ;; Automatically collect all slots bound by OpenBestOf and wanted by WantDepTerm
 (rule ((= _g (OpenBestOf _d _m slot _c)))
       ((slot-bound slot))
+      :ruleset proto)
+
+;; Plane 8: Proxy metric guard — OpenBestOf cannot select a winner on a Proxy metric
+(rule ((= _g (OpenBestOf _d m _slot (ChoiceId c)))
+       (metric-role m "proxy"))
+      ((proto-error "proxy-choice-metric" c "OpenBestOf cannot select a winner on a Proxy metric — use a Gold downstream metric"))
       :ruleset proto)
 
 (rule ((= _g (WantDepTerm _t slot)))

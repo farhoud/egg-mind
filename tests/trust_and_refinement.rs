@@ -676,6 +676,9 @@ fn test_typed_contracts_fallback_and_canonical_leasing() {
             tier: 2,
             art_id: "ref_art".into(),
             facet: "*".into(),
+            run_id: None,
+            seed: None,
+            split_hash: None,
         }
         .into(),
     )
@@ -929,6 +932,9 @@ fn test_tick_json_serialization_self_perf_isolation_uncap_and_missing_checks() {
             tier: 1,
             art_id: "eng_v1".into(),
             facet: "*".into(),
+            run_id: None,
+            seed: None,
+            split_hash: None,
         }
         .into(),
     )

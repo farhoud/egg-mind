@@ -71,7 +71,10 @@ fn print_schema(filter: Option<&str>) {
         ("AssignWorker", r#"{"event":"AssignWorker","worker_id":"<w>","goal":<Goal>}"#),
         ("ReleaseWorker", r#"{"event":"ReleaseWorker","worker_id":"<w>"}"#),
         ("FlagFlaw", r#"{"event":"FlagFlaw","art_id":"<a>","facet":"*","reason":"<why>"}"#),
-        ("RecordEvidence", r#"{"event":"RecordEvidence","ev_id":"<id>","hyp":{"claim":"<c>","scope":"<s>"},"polarity":"Supports"|"Refutes","tier":2,"art_id":"<a>","facet":"*"}"#),
+        ("RecordEvidence", r#"{"event":"RecordEvidence","ev_id":"<id>","hyp":{"claim":"<c>","scope":"<s>"},"polarity":"Supports"|"Refutes","tier":2,"art_id":"<a>","facet":"*","run_id":"<opt>","seed":"<opt>","split_hash":"<opt>"}"#),
+        ("RecordReplicateEval", r#"{"event":"RecordReplicateEval","art_id":"<a>","metric":"<m>","value":0.985,"replicate_key":"seed=42","run_id":"<opt>","actor":"<actor>","harness_art":"<h>"}"#),
+        ("DeclareMetric", r#"{"event":"DeclareMetric","metric":"<m>","role":"Gold"|"Proxy"|"Diagnostic","noise_floor":0.01,"min_sweep_points":3}"#),
+        ("AcquireResource", r#"{"event":"AcquireResource","worker_id":"<w>","pool":"gpu:rtx3090","capacity":1}"#),
     ];
     let needle = filter.map(|s| s.to_lowercase());
     let mut matched = 0usize;

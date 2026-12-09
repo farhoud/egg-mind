@@ -142,9 +142,62 @@ export function parseTermExpr(input) {
   return out;
 }
 
+function parseMinSeedsPred(metric, rawValue, ctxLabel) {
+  const m = validateMetricName(metric, ctxLabel);
+  const val = Number(rawValue);
+  if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1) {
+    throw new Error(`${ctxLabel}: min_seeds value must be a positive integer >= 1`);
+  }
+  return { MinSeeds: [m, Math.trunc(val)] };
+}
+
+function parseMaxSpreadPred(metric, rawValue, ctxLabel) {
+  const m = validateMetricName(metric, ctxLabel);
+  const val = Number(rawValue);
+  if (!Number.isFinite(val) || val < 0) {
+    throw new Error(`${ctxLabel}: max_spread value must be a finite number >= 0`);
+  }
+  return { MaxSpread: [m, val] };
+}
+
+export function buildDeclareMetricEvent(item, ctxLabel = 'declare_metric') {
+  const metric = validateMetricName(item?.metric, ctxLabel);
+  const rawRole =
+    item?.role === undefined || item?.role === null || item?.role === ''
+      ? 'gold'
+      : String(item.role).trim().toLowerCase();
+  let role;
+  if (rawRole === 'gold') role = 'Gold';
+  else if (rawRole === 'proxy') role = 'Proxy';
+  else if (rawRole === 'diagnostic') role = 'Diagnostic';
+  else throw new Error(`${ctxLabel}: role must be "gold", "proxy", or "diagnostic", got "${item.role}"`);
+
+  const noiseFloor =
+    item?.noise_floor === undefined || item?.noise_floor === null ? 0 : Number(item.noise_floor);
+  if (!Number.isFinite(noiseFloor) || noiseFloor < 0) {
+    throw new Error(`${ctxLabel}: noise_floor must be a finite number >= 0`);
+  }
+
+  const rawSweep =
+    item?.min_sweep_points === undefined || item?.min_sweep_points === null ? 0 : Number(item.min_sweep_points);
+  if (!Number.isFinite(rawSweep) || !Number.isInteger(rawSweep) || rawSweep < 0) {
+    throw new Error(`${ctxLabel}: min_sweep_points must be a non-negative integer`);
+  }
+
+  return {
+    event: 'DeclareMetric',
+    metric,
+    role,
+    noise_floor: noiseFloor,
+    min_sweep_points: Math.trunc(rawSweep),
+  };
+}
+
 export function buildPred(p) {
   if (!p || typeof p !== 'object') {
-    throw new Error('pred must be {ge:{metric,value}}, {le:{metric,value}}, {lt:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}');
+    throw new Error(
+      'pred must be {ge|le|lt|min_seeds|max_spread:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}'
+    );
   }
   if (p.ge) {
     const val = Number(p.ge.value);
@@ -161,43 +214,67 @@ export function buildPred(p) {
     if (!Number.isFinite(val)) throw new Error('pred.lt: value must be a finite number');
     return { Lt: [validateMetricName(p.lt.metric, 'pred.lt'), val] };
   }
+  if (p.min_seeds) {
+    return parseMinSeedsPred(p.min_seeds.metric, p.min_seeds.value, 'pred.min_seeds');
+  }
+  if (p.max_spread) {
+    return parseMaxSpreadPred(p.max_spread.metric, p.max_spread.value, 'pred.max_spread');
+  }
   if (p.and) return { And: [buildPred(p.and[0]), buildPred(p.and[1])] };
   if (typeof p.op === 'string' || typeof p.metric === 'string') {
     const m = validateMetricName(p.metric, 'pred');
     const op = String(p.op || 'ge').trim().toLowerCase();
+    if (op === 'min_seeds') return parseMinSeedsPred(m, p.value, 'pred');
+    if (op === 'max_spread') return parseMaxSpreadPred(m, p.value, 'pred');
     const val = Number(p.value);
     if (!Number.isFinite(val)) throw new Error('pred: value must be a finite number');
     if (op === 'ge' || op === '>=' || op === 'gte') return { Ge: [m, val] };
     if (op === 'le' || op === '<=' || op === 'lte') return { Le: [m, val] };
     if (op === 'lt' || op === '<') return { Lt: [m, val] };
-    throw new Error(`pred: op must be "ge", "le", or "lt", got "${p.op}"`);
+    throw new Error(`pred: op must be "ge", "le", "lt", "min_seeds", or "max_spread", got "${p.op}"`);
   }
-  throw new Error('pred must have {ge:{metric,value}}, {le:{metric,value}}, {lt:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}');
+  throw new Error(
+    'pred must have {ge|le|lt|min_seeds|max_spread:{metric,value}}, {metric,op,value}, or {and:[p1,p2]}'
+  );
 }
 
 export function buildChecksPred(checks, ctxLabel) {
   if (!Array.isArray(checks) || checks.length === 0) {
-    throw new Error(`${ctxLabel}: sla_checks must be a non-empty array of {metric, op: "ge"|"le"|"lt", value}`);
+    throw new Error(
+      `${ctxLabel}: sla_checks must be a non-empty array of {metric, op: "ge"|"le"|"lt"|"min_seeds"|"max_spread", value}`
+    );
   }
   const built = checks.map((c, idx) => {
-    const m = validateMetricName(c?.metric, `${ctxLabel}.sla_checks[${idx}]`);
+    const itemCtx = `${ctxLabel}.sla_checks[${idx}]`;
+    if (c && typeof c === 'object') {
+      if (c.min_seeds) return parseMinSeedsPred(c.min_seeds.metric, c.min_seeds.value, itemCtx);
+      if (c.max_spread) return parseMaxSpreadPred(c.max_spread.metric, c.max_spread.value, itemCtx);
+    }
+    const m = validateMetricName(c?.metric, itemCtx);
     const op = String(c?.op || 'ge').trim().toLowerCase();
+    if (op === 'min_seeds') return parseMinSeedsPred(m, c?.value, itemCtx);
+    if (op === 'max_spread') return parseMaxSpreadPred(m, c?.value, itemCtx);
     const val = Number(c?.value);
     if (!Number.isFinite(val)) {
-      throw new Error(`${ctxLabel}.sla_checks[${idx}]: value must be a finite number`);
+      throw new Error(`${itemCtx}: value must be a finite number`);
     }
     if (op === 'ge' || op === '>=' || op === 'gte') return { Ge: [m, val] };
     if (op === 'le' || op === '<=' || op === 'lte') return { Le: [m, val] };
     if (op === 'lt' || op === '<') return { Lt: [m, val] };
-    throw new Error(`${ctxLabel}.sla_checks[${idx}]: op must be "ge", "le", or "lt", got "${c.op}"`);
+    throw new Error(
+      `${itemCtx}: op must be "ge", "le", "lt", "min_seeds", or "max_spread", got "${c?.op}"`
+    );
   });
   return built.reduce((acc, p) => ({ And: [acc, p] }));
 }
 
 /** Build a UnifiedGoal JSON object from a compact LLM-friendly descriptor. */
 export function buildGoal(g) {
-  if (!g || typeof g !== 'object') throw new Error('goal descriptor must be an object with "kind"');
-  switch (g.kind) {
+  if (!g || typeof g !== 'object') throw new Error('goal descriptor must be an object with "kind" or "type"');
+  const kind = typeof g.kind === 'string' && g.kind.trim()
+    ? g.kind.trim()
+    : (typeof g.type === 'string' && g.type.trim() ? g.type.trim() : undefined);
+  switch (kind) {
     case 'explore':
       return { Explore: reqStr(g, 'topic', 'goal(explore)') };
     case 'htn':
@@ -226,6 +303,20 @@ export function buildGoal(g) {
           min_tier: g.min_tier ?? 2,
         },
       };
+    case 'resolve_hyp': {
+      const claim = reqStr(g, 'claim', 'goal(resolve_hyp)');
+      const scope = typeof g.scope === 'string' && g.scope.trim() ? g.scope.trim() : 'global';
+      const rawTier = g.min_tier === undefined || g.min_tier === null ? 2 : Number(g.min_tier);
+      if (!Number.isFinite(rawTier) || !Number.isInteger(rawTier) || rawTier < 1 || rawTier > 3) {
+        throw new Error('goal(resolve_hyp): min_tier must be an integer 1..3');
+      }
+      return {
+        ResolveHyp: {
+          hyp: { claim, scope },
+          min_tier: Math.trunc(rawTier),
+        },
+      };
+    }
     case 'and':
       return { And: [buildGoal(g.left), buildGoal(g.right)] };
     case 'or':
@@ -248,7 +339,7 @@ export function buildGoal(g) {
     }
     default:
       throw new Error(
-        `unknown goal kind "${g.kind}" (expected explore|htn|refine|require|want_dep|gate|then|and|or|fallback|open_best_of)`
+        `unknown goal kind "${kind}" (expected explore|htn|refine|require|want_dep|gate|resolve_hyp|then|and|or|fallback|open_best_of)`
       );
   }
 }

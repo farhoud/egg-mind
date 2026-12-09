@@ -1,11 +1,11 @@
 ---
 name: egg-mind-coordinator
-description: Orchestrate egg-mind v0.6.3 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, base worktree handoffs, and wait_for any fan-out.
+description: Orchestrate egg-mind v0.7.0 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, Plane-8 DS/ML replicate & compute-pool algebra, base worktree handoffs, and wait_for any fan-out.
 ---
 
 # Egg-Mind Swarm Coordinator
 
-Orchestrate research, staged leaf builds, independent audits, and choice settlement using `egg-mind` v0.6.3 and `subzero`.
+Orchestrate research, staged leaf builds, independent audits, empirical ML runs, and choice settlement using `egg-mind` v0.7.0 and `subzero`.
 
 ## Core Invariants
 
@@ -16,7 +16,7 @@ Orchestrate research, staged leaf builds, independent audits, and choice settlem
 ## Playbook
 
 ### 1. Initialize Memory (`egg_init`)
-Declare `root_idea`, shared `specs` (`[{name, dom, cod}]`, such as a benchmark harness and final release target), and target `slas` (one-sided or bounded `[min_lo, max_hi]` intervals). `egg_init` bootstraps `ci_harness` automatically.
+Declare `root_idea`, shared `specs` (`[{name, dom, cod}]`, such as a benchmark harness and final release target), target `slas` (one-sided or bounded `[min_lo, max_hi]` intervals), and (for DS/ML runs) `metrics` roles (`gold` / `proxy` / `diagnostic` + `noise_floor`). `egg_init` bootstraps `ci_harness` automatically.
 
 ```jsonc
 egg_init({
@@ -27,7 +27,7 @@ egg_init({
 ```
 
 ### 2. Plan Workflow & Parallel Exploration (`egg_plan_workflow`)
-Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `best_of` -> `want_dep` / `refine` / `gate`):
+Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `resolve_hyp` / `best_of` -> `want_dep` / `refine` / `gate`):
 - Lease each explore handle (`egg_lease({ action: "assign", worker_id, target: "explore:<topic>" })`) and fan out `explorer` workers in parallel.
 - Explorers write concise reports under `.agents/reports/` and submit with `kind: "report"` and `topic: "<topic>"`.
 - Independent `critic` approval (`egg_verify({ action: "pass_critic", art_id })`) auto-closes `Explore(<topic>)`.
@@ -35,7 +35,7 @@ Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `best_of`
 ### 3. Register Staged Contenders (`egg_add_contender`)
 Decompose every `best_of` contender into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf):
 - Put shared test harnesses and fixtures in `shared_deps` (e.g. `shared_deps: ["mock_fleet"]`) so congruence closure proves them once across all contenders.
-- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric).
+- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric; for stochastic DS/ML runs, add `min_seeds` & `max_spread` checks).
 - If a leaf proves oversized mid-run (`> 400 LOC` or `> 4` files), split it cleanly via `egg_decompose` before building.
 
 ```jsonc
@@ -48,10 +48,15 @@ egg_add_contender({
 })
 ```
 
-### 4. Enforce the Oracle Feasibility Gate
+### 4. Enforce the Oracle Feasibility Gate & Plane-8 DS/ML Guardrails
 Before trusting benchmark numbers from any synthetic harness (`kind: "harness"`):
 - Have `critic` audit the harness and verify an idealized oracle simultaneously satisfies every active SLA (confirming no SLA is impossible or trivially gamed).
 - `critic` must pass `oracle_verified: true` (plus `oracle_evidence`) in `egg_verify` before the harness can pass. Never score contenders on an unverified harness.
+- **Data Science / ML runs (Plane 8, v0.7.0):**
+  - **Declare metric roles & noise floor:** Register `metrics` (`role: "gold" | "proxy" | "diagnostic"`, `noise_floor`) in `egg_init` or `egg_plan({ action: "declare_metric", ... })` so proxy monitors can never be targeted by `best_of` (`[proxy-choice-metric]`).
+  - **Multi-seed statistical SLAs:** Include `min_seeds` (`>= 3`) and `max_spread` in `sla_checks` for stochastic training/eval (scored via critic `eval_replicate`).
+  - **Open scientific hypotheses:** Use `resolve_hyp` in `egg_plan_workflow` when refuting a hypothesis is a valid `$DONE` finding (instead of forcing a positive `gate`).
+  - **Exclusive GPU/compute leasing:** Pass `resource_pool` + `pool_capacity` (e.g., `resource_pool: "gpu0", pool_capacity: 1`) on `egg_lease` for exclusive GPU runs to prevent `[resource-contention]` (auto-released on `ReleaseWorker` / `subzero:turn-settled`).
 
 ### 5. Subzero Orchestration Rules
 - **Explicit `agent` (`require_agent: true`):** Always pass `agent: "explorer"`, `"builder"`, or `"critic"` on every `subagent(...)` call. Never omit `agent` or rely on `general`/`fallback`.

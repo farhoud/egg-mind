@@ -1,11 +1,12 @@
 /**
- * egg-mind Pi Extension (`egg-mind-pi` v0.6.3)
+ * egg-mind Pi Extension (`egg-mind-pi` v0.7.0)
  *
  * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
- *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`).
+ *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`, `egg_lease`).
+ *  - Plane 8 Empirical Data-Science & Replicate Algebra: `DeclareMetric` (Gold/Proxy/Diagnostic roles + noise floors), `RecordReplicateEval` (`min_seeds` / `max_spread` envelopes + `effective_n`), `ResolveHyp`, `AcquireResource` pools, and `RecordEvidence` lineage (`run_id` / `seed` / `split_hash`).
  *  - Divide-and-Conquer via `egg_decompose` + staged contenders (`shared_deps`, `stages`, `combinator`) + non-blocking leaf size advisories.
  *  - `egg_interfaces`: per-entry budgeted Proven Interface Map (`<= 4500` chars) backed by `.egg-memory/interfaces.json` + `RegisterInterface`.
- *  - `egg_inspect`: read-only structured inspector for rejections (with spilled notes), SLAs/eval_perf, flaws, evidence, harnesses, and artifacts.
+ *  - `egg_inspect`: read-only structured inspector for rejections (with spilled notes), SLAs/eval_perf/replicates/metric roles, flaws, evidence lineage + `ResolveHyp`, harnesses, and artifacts.
  *  - Pruned active-cycle `handles.json` (`_active_plan`, `SupersedePlan`, `CloseChoice`, `CapBranch`, proven leaves/explores) + non-starving `nextStepWithHandles`.
  *  - True Turn-0 post-compaction state card (`session_compact` + `context` hook + `before_agent_start` fallback, hard-capped `<= 1500` chars).
  *  - Conditional role-aware `before_agent_start` invariant prompt injection (strictly silent when uninitialized).
@@ -18,6 +19,7 @@ import path from 'node:path';
 import {
   MAX_REJECT_FEEDBACK_CHARS,
   buildChecksPred,
+  buildDeclareMetricEvent,
   buildGoal,
   buildPred,
   buildSizeAdvisory,
@@ -74,6 +76,7 @@ import { buildRoleInvariants, detectEggRole } from './lib/prompts.mjs';
 export {
   buildChecksPred,
   buildCompactionStateCard,
+  buildDeclareMetricEvent,
   buildGoal,
   buildPred,
   buildRoleInvariants,
@@ -453,6 +456,21 @@ export default function registerEggMemory(pi) {
             required: ['metric'],
           },
         },
+        metrics: {
+          type: 'array',
+          description:
+            'Optional metric role declarations: [{metric, role?: "gold"|"proxy"|"diagnostic", noise_floor?, min_sweep_points?}].',
+          items: {
+            type: 'object',
+            properties: {
+              metric: { type: 'string' },
+              role: { type: 'string', enum: ['gold', 'proxy', 'diagnostic', 'Gold', 'Proxy', 'Diagnostic'] },
+              noise_floor: { type: 'number' },
+              min_sweep_points: { type: 'number' },
+            },
+            required: ['metric'],
+          },
+        },
       },
       required: ['root_idea'],
     },
@@ -509,6 +527,9 @@ export default function registerEggMemory(pi) {
             max_hi: maxHi,
           });
         }
+        for (let i = 0; i < (args.metrics || []).length; i++) {
+          batch.push(buildDeclareMetricEvent(args.metrics[i], `egg_init.metrics[${i}]`));
+        }
         clearSidecars(root);
         await runEgg(root, ['init', rootIdea]);
         await runEgg(root, ['append-batch', JSON.stringify(batch)]);
@@ -553,7 +574,12 @@ export default function registerEggMemory(pi) {
             properties: {
               kind: {
                 type: 'string',
-                enum: ['explore', 'parallel_explore', 'best_of', 'refine', 'require', 'want_dep', 'gate'],
+                enum: ['explore', 'parallel_explore', 'best_of', 'refine', 'require', 'want_dep', 'gate', 'resolve_hyp'],
+              },
+              type: {
+                type: 'string',
+                enum: ['explore', 'parallel_explore', 'best_of', 'refine', 'require', 'want_dep', 'gate', 'resolve_hyp'],
+                description: 'Alias for kind (e.g. { type: "resolve_hyp", claim, scope?, min_tier? }).',
               },
               topic: { type: 'string', description: 'For explore: topic name (creates handle "explore:<topic>").' },
               topics: {
@@ -567,13 +593,16 @@ export default function registerEggMemory(pi) {
               dir: { type: 'string', enum: ['max', 'min'], description: 'For best_of: max or min (default: "max").' },
               term: { type: 'string', description: 'For refine/require/want_dep: Term DSL like "spec:integrated".' },
               tag: { type: 'string', description: 'For require: yield tag (optional).' },
-              op: { type: 'string', enum: ['ge', 'le', 'lt'], description: 'For require: "ge", "le" (inclusive upper bound, e.g. timeout_rate_pct <= 0.0), or "lt" (default: "ge").' },
+              op: {
+                type: 'string',
+                enum: ['ge', 'le', 'lt', 'min_seeds', 'max_spread'],
+                description: 'For require: "ge", "le" (inclusive upper bound, e.g. timeout_rate_pct <= 0.0), "lt", "min_seeds", or "max_spread" (default: "ge").',
+              },
               value: { type: 'number', description: 'For require: threshold number.' },
-              claim: { type: 'string', description: 'For gate: hypothesis claim.' },
-              scope: { type: 'string', description: 'For gate: scope (default: "global").' },
-              min_tier: { type: 'number', description: 'For gate: min evidence tier 1..3 (default: 2).' },
+              claim: { type: 'string', description: 'For gate / resolve_hyp: hypothesis claim.' },
+              scope: { type: 'string', description: 'For gate / resolve_hyp: scope (default: "global").' },
+              min_tier: { type: 'number', description: 'For gate / resolve_hyp: min evidence tier 1..3 (default: 2).' },
             },
-            required: ['kind'],
           },
         },
       },
@@ -600,13 +629,19 @@ export default function registerEggMemory(pi) {
 
         for (let i = 0; i < args.steps.length; i++) {
           const st = args.steps[i];
-          const lbl = `steps[${i}] (${st?.kind})`;
+          const stepKind =
+            typeof st?.kind === 'string' && st.kind.trim()
+              ? st.kind.trim()
+              : typeof st?.type === 'string' && st.type.trim()
+                ? st.type.trim()
+                : '';
+          const lbl = `steps[${i}] (${stepKind || 'unknown'})`;
           let goal;
-          if (st.kind === 'explore') {
+          if (stepKind === 'explore') {
             const topic = reqStr(st, 'topic', lbl);
             goal = { Explore: topic };
             newHandles.push([`explore:${topic}`, { goal, plan_id: planId, topic }]);
-          } else if (st.kind === 'parallel_explore') {
+          } else if (stepKind === 'parallel_explore') {
             if (!Array.isArray(st.topics) || st.topics.length === 0) {
               throw new Error(`${lbl}: "topics" must be a non-empty array of topic strings`);
             }
@@ -620,7 +655,7 @@ export default function registerEggMemory(pi) {
               return g;
             });
             goal = expGoals.reduceRight((acc, cur) => ({ And: [cur, acc] }));
-          } else if (st.kind === 'best_of') {
+          } else if (stepKind === 'best_of') {
             const choice = reqStr(st, 'choice', lbl);
             const metric = validateMetricName(st.metric, lbl);
             const slot = (st.slot && st.slot.trim()) || `best_${choice}`;
@@ -633,25 +668,19 @@ export default function registerEggMemory(pi) {
                 choice,
               },
             };
-          } else if (st.kind === 'refine') {
+          } else if (stepKind === 'refine') {
             const termStr = reqStr(st, 'term', lbl);
             goal = { RefineTerm: parseTermExpr(termStr) };
             newHandles.push([`refine:${termStr}`, { goal, implements: termStr, plan_id: planId }]);
-          } else if (st.kind === 'require') {
+          } else if (stepKind === 'require') {
             const termStr = reqStr(st, 'term', lbl);
             const metric = validateMetricName(st.metric, lbl);
             const op = String(st.op || 'ge').trim().toLowerCase();
-            const val = Number(st.value);
-            if (!Number.isFinite(val)) throw new Error(`${lbl}: value must be a finite number`);
-            let pred;
-            if (op === 'ge' || op === '>=' || op === 'gte') pred = { Ge: [metric, val] };
-            else if (op === 'le' || op === '<=' || op === 'lte') pred = { Le: [metric, val] };
-            else if (op === 'lt' || op === '<') pred = { Lt: [metric, val] };
-            else throw new Error(`${lbl}: op must be "ge", "le", or "lt", got "${st.op}"`);
+            const pred = buildPred({ metric, op, value: st.value });
             const tag = (st.tag && st.tag.trim()) || termStr.replace(/[^A-Za-z0-9_]/g, '_');
             goal = { RequireTerm: { term: parseTermExpr(termStr), tag, pred } };
             newHandles.push([`require:${tag}`, { goal, implements: termStr, tag, plan_id: planId }]);
-          } else if (st.kind === 'want_dep') {
+          } else if (stepKind === 'want_dep') {
             const termStr = reqStr(st, 'term', lbl);
             const slot = reqStr(st, 'slot', lbl);
             if (knownSlots.size > 0 && !knownSlots.has(slot)) {
@@ -662,7 +691,7 @@ export default function registerEggMemory(pi) {
             }
             goal = { WantDepTerm: { term: parseTermExpr(termStr), slot } };
             newHandles.push([`want_dep:${slot}`, { goal, implements: termStr, slot, plan_id: planId }]);
-          } else if (st.kind === 'gate') {
+          } else if (stepKind === 'gate') {
             const claim = reqStr(st, 'claim', lbl);
             goal = {
               Gate: {
@@ -671,8 +700,22 @@ export default function registerEggMemory(pi) {
               },
             };
             newHandles.push([`gate:${claim}`, { goal, plan_id: planId }]);
+          } else if (stepKind === 'resolve_hyp') {
+            const claim = reqStr(st, 'claim', lbl);
+            const scope = typeof st.scope === 'string' && st.scope.trim() ? st.scope.trim() : 'global';
+            const rawTier = st.min_tier === undefined || st.min_tier === null ? 2 : Number(st.min_tier);
+            if (!Number.isFinite(rawTier) || !Number.isInteger(rawTier) || rawTier < 1 || rawTier > 3) {
+              throw new Error(`${lbl}: min_tier must be an integer 1..3`);
+            }
+            goal = {
+              ResolveHyp: {
+                hyp: { claim, scope },
+                min_tier: Math.trunc(rawTier),
+              },
+            };
+            newHandles.push([`hyp:${claim}`, { goal, claim, scope, min_tier: Math.trunc(rawTier), plan_id: planId }]);
           } else {
-            throw new Error(`${lbl}: unknown step kind "${st?.kind}"`);
+            throw new Error(`${lbl}: unknown step kind "${stepKind}"`);
           }
           builtSteps.push(goal);
         }
@@ -764,12 +807,12 @@ export default function registerEggMemory(pi) {
         sla_checks: {
           type: 'array',
           description:
-            'Required hard predicates this contender must satisfy: [{metric, op: "ge"|"le"|"lt", value}]. Prefer "le" (<=) for inclusive upper bounds like timeout_rate_pct <= 0.0 (e.g. [{metric:"tests_passed", op:"ge", value:1}, {metric:"timeout_rate_pct", op:"le", value:0.0}]).',
+            'Required hard predicates this contender must satisfy: [{metric, op: "ge"|"le"|"lt"|"min_seeds"|"max_spread", value}]. Prefer "le" (<=) for inclusive upper bounds, "min_seeds" (>= N distinct replicates), and "max_spread" (max - min <= D).',
           items: {
             type: 'object',
             properties: {
               metric: { type: 'string' },
-              op: { type: 'string', enum: ['ge', 'le', 'lt'] },
+              op: { type: 'string', enum: ['ge', 'le', 'lt', 'min_seeds', 'max_spread'] },
               value: { type: 'number' },
             },
             required: ['metric', 'op', 'value'],
@@ -1024,13 +1067,13 @@ export default function registerEggMemory(pi) {
     name: 'egg_plan',
     label: 'Define Spec / Watch / SLA',
     description:
-      'Define typed specs (`define_spec`), watch composite Terms (`watch`), set SLA targets (`set_sla`), supersede an old plan (`supersede_plan`), or attach advanced custom combinator goals (`add_refinement`, `add_candidate`). For standard Explore -> OpenBestOf -> WantDep workflows, prefer `egg_plan_workflow`, `egg_add_contender`, and `egg_decompose`.',
+      'Define typed specs (`define_spec`), watch composite Terms (`watch`), set SLA targets (`set_sla`), declare metric roles & noise floors (`declare_metric`), supersede an old plan (`supersede_plan`), or attach advanced custom combinator goals (`add_refinement`, `add_candidate`). For standard Explore -> OpenBestOf -> WantDep workflows, prefer `egg_plan_workflow`, `egg_add_contender`, and `egg_decompose`.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['define_spec', 'watch', 'set_sla', 'add_refinement', 'add_candidate', 'supersede_plan'],
+          enum: ['define_spec', 'watch', 'set_sla', 'declare_metric', 'add_refinement', 'add_candidate', 'supersede_plan'],
         },
         name: { type: 'string', description: 'Spec name or watch name.' },
         dom: { type: 'string' },
@@ -1039,6 +1082,19 @@ export default function registerEggMemory(pi) {
         metric: { type: 'string' },
         min_lo: { type: 'number' },
         max_hi: { type: 'number' },
+        role: {
+          type: 'string',
+          enum: ['gold', 'proxy', 'diagnostic', 'Gold', 'Proxy', 'Diagnostic'],
+          description: 'For declare_metric: metric role ("gold", "proxy", or "diagnostic"; default: "gold").',
+        },
+        noise_floor: {
+          type: 'number',
+          description: 'For declare_metric: empirical noise floor >= 0 (default: 0).',
+        },
+        min_sweep_points: {
+          type: 'number',
+          description: 'For declare_metric: minimum sweep points >= 0 (default: 0).',
+        },
         htn_id: { type: 'string', description: 'HTN task ID (defaults to root_idea for add_refinement / supersede_plan).' },
         plan_id: { type: 'string' },
         old_plan_id: { type: 'string', description: 'For supersede_plan: superseded plan ID.' },
@@ -1050,7 +1106,7 @@ export default function registerEggMemory(pi) {
         subgoal: {
           type: 'object',
           description:
-            'Advanced Goal descriptor: {kind:"explore",topic} | {kind:"refine",term} | {kind:"require",term,tag,pred:{ge|le|lt:{metric,value}}} | {kind:"want_dep",term,slot} | {kind:"open_best_of",dir:"max"|"min",metric,slot,choice} | {kind:"then",first,second} | {kind:"fallback",primary,backup}.',
+            'Advanced Goal descriptor: {kind:"explore",topic} | {kind:"refine",term} | {kind:"require",term,tag,pred:{ge|le|lt|min_seeds|max_spread:{metric,value}}} | {kind:"want_dep",term,slot} | {kind:"gate"|"resolve_hyp",claim,scope?,min_tier?} | {kind:"open_best_of",dir:"max"|"min",metric,slot,choice} | {kind:"then",first,second} | {kind:"fallback",primary,backup}.',
         },
       },
       required: ['action'],
@@ -1096,6 +1152,11 @@ export default function registerEggMemory(pi) {
               String(minLo),
               String(maxHi),
             ]);
+            break;
+          }
+          case 'declare_metric': {
+            const ev = buildDeclareMetricEvent(args, 'declare_metric');
+            await runEgg(root, ['append', JSON.stringify(ev)]);
             break;
           }
           case 'add_refinement': {
@@ -1462,21 +1523,24 @@ export default function registerEggMemory(pi) {
     },
   });
 
-  // 6. Verify / Evaluate / Reject artifact (stamps trusted SUBZERO_AGENT_NAME on pass_critic, pass_both & eval_perf!)
+  // 6. Verify / Evaluate / Reject artifact (stamps trusted SUBZERO_AGENT_NAME on pass_critic, pass_both, eval_perf & eval_replicate!)
   pi.registerTool({
     name: 'egg_verify',
     label: 'Verify or Score Artifact',
     description:
-      'Record verification checks or independent evaluation metrics: pass_mech (tests passed -> status=1), pass_critic (independent reviewer != author -> closes Explore reports, or pairs with pass_mech for status=2/Proven), pass_both (atomically records BOTH pass_mech + pass_critic in one call when critic ran tests AND audited code — still enforces critic != author), eval_perf (independent metric), or reject (target optional — auto-inferred from artifact implements or Explore topic; Explore rejections cleanly taint via FlagFlaw). Inside a subzero child, actor is stamped from SUBZERO_AGENT_NAME to prevent self-verification.',
+      'Record verification checks or independent evaluation metrics: pass_mech (tests passed -> status=1), pass_critic (independent reviewer != author -> closes Explore reports, or pairs with pass_mech for status=2/Proven), pass_both (atomically records BOTH pass_mech + pass_critic in one call when critic ran tests AND audited code — still enforces critic != author), eval_perf (independent metric), eval_replicate (per-seed/per-fold replicate measurement with replicate_key & optional run_id), or reject (target optional — auto-inferred from artifact implements or Explore topic; Explore rejections cleanly taint via FlagFlaw). Inside a subzero child, actor is stamped from SUBZERO_AGENT_NAME to prevent self-verification.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['pass_mech', 'pass_critic', 'pass_both', 'eval_perf', 'reject'] },
+        action: { type: 'string', enum: ['pass_mech', 'pass_critic', 'pass_both', 'eval_perf', 'eval_replicate', 'reject'] },
         art_id: { type: 'string' },
-        actor: { type: 'string', description: 'Verifier identity (auto-overridden by SUBZERO_AGENT_NAME for pass_critic/pass_both/eval_perf in children).' },
+        actor: { type: 'string', description: 'Verifier identity (auto-overridden by SUBZERO_AGENT_NAME for pass_critic/pass_both/eval_perf/eval_replicate in children).' },
         harness_art: { type: 'string', description: 'Harness artifact ID (default: "ci_harness").' },
         metric: { type: 'string', description: 'Short metric identifier (letters, digits, _, ., - only; max 64 chars).' },
-        lo: { type: 'number', description: 'Lower bound (or point metric value when hi is omitted) for eval_perf.' },
+        value: { type: 'number', description: 'Measured numeric value for eval_replicate (falls back to lo if omitted).' },
+        replicate_key: { type: 'string', description: 'Required replicate identifier for eval_replicate (e.g. "seed=42" or "fold=0").' },
+        run_id: { type: 'string', description: 'Optional training/eval run ID for eval_replicate lineage & effective_n tracking.' },
+        lo: { type: 'number', description: 'Lower bound (or point metric value when hi is omitted) for eval_perf; also alias for value in eval_replicate.' },
         hi: { type: 'number', description: 'Optional upper bound for eval_perf (defaults to lo for point metrics).' },
         notes: { type: 'string', description: 'Optional measurement notes/context (never put prose inside metric).' },
         target: {
@@ -1614,6 +1678,28 @@ export default function registerEggMemory(pi) {
             metric,
             lo,
             hi,
+            actor: childAgent || args.actor || 'critic',
+            harness_art: harness,
+          };
+        } else if (args.action === 'eval_replicate') {
+          const metric = validateMetricName(args.metric, 'eval_replicate');
+          const rawVal = args.value !== undefined && args.value !== null ? args.value : args.lo;
+          if (rawVal === undefined || rawVal === null) {
+            throw new Error('eval_replicate: value (or lo alias) is required');
+          }
+          const value = Number(rawVal);
+          if (!Number.isFinite(value)) {
+            throw new Error('eval_replicate: value (or lo alias) must be a finite number');
+          }
+          const replicateKey = reqStr(args, 'replicate_key', 'eval_replicate');
+          const runId = typeof args.run_id === 'string' && args.run_id.trim() ? args.run_id.trim() : undefined;
+          ev = {
+            event: 'RecordReplicateEval',
+            art_id: artId,
+            metric,
+            value,
+            replicate_key: replicateKey,
+            ...(runId ? { run_id: runId } : {}),
             actor: childAgent || args.actor || 'critic',
             harness_art: harness,
           };
@@ -1755,6 +1841,9 @@ export default function registerEggMemory(pi) {
         scope: { type: 'string' },
         polarity: { type: 'string', enum: ['supports', 'refutes'] },
         tier: { type: 'number', description: '1=Exploratory, 2=Verified, 3=Replicated' },
+        run_id: { type: 'string', description: 'Optional training/eval run ID for record_evidence lineage & effective_n tracking.' },
+        seed: { type: 'string', description: 'Optional seed identifier for record_evidence lineage tracking.' },
+        split_hash: { type: 'string', description: 'Optional dataset split hash for record_evidence lineage tracking.' },
         art_id: {
           type: 'string',
           description: 'Artifact ID (optional for flag_flaw / record_evidence when `term` is given, or for global record_evidence).',
@@ -1827,6 +1916,18 @@ export default function registerEggMemory(pi) {
             if (resolved.autoResolved) {
               notes.push(`Bound evidence to artifact '${resolved.artId}'`);
             }
+            const runId =
+              typeof args.run_id === 'string' && args.run_id.trim() ? args.run_id.trim() : undefined;
+            const seed =
+              typeof args.seed === 'string' && args.seed.trim()
+                ? args.seed.trim()
+                : typeof args.seed === 'number' && Number.isFinite(args.seed)
+                  ? String(args.seed)
+                  : undefined;
+            const splitHash =
+              typeof args.split_hash === 'string' && args.split_hash.trim()
+                ? args.split_hash.trim()
+                : undefined;
             ev = {
               event: 'RecordEvidence',
               ev_id: args.ev_id || `ev_${Date.now()}`,
@@ -1835,6 +1936,9 @@ export default function registerEggMemory(pi) {
               tier: Number(args.tier ?? 2),
               art_id: resolved.artId,
               facet: args.facet || '*',
+              ...(runId ? { run_id: runId } : {}),
+              ...(seed ? { seed } : {}),
+              ...(splitHash ? { split_hash: splitHash } : {}),
             };
             break;
           }
@@ -1990,6 +2094,14 @@ export default function registerEggMemory(pi) {
           type: 'object',
           description: 'Optional legacy goal descriptor object if not using `target`.',
         },
+        resource_pool: {
+          type: 'string',
+          description: 'Optional bounded resource pool (e.g. "gpu:rtx3090", "gpu:0") to acquire atomically alongside assign; automatically released on ReleaseWorker.',
+        },
+        pool_capacity: {
+          type: 'number',
+          description: 'Positive integer capacity of resource_pool (default: 1).',
+        },
       },
       required: ['action', 'worker_id'],
     },
@@ -2000,10 +2112,30 @@ export default function registerEggMemory(pi) {
         const persistedLeases = readJsonFile(leasesPath(root), {});
         if (args.action === 'assign') {
           const built = resolveLeaseGoal(root, args.target, args.goal);
-          await runEgg(root, [
-            'append',
-            JSON.stringify({ event: 'AssignWorker', worker_id: workerId, goal: built }),
-          ]);
+          const resourcePool =
+            typeof args.resource_pool === 'string' && args.resource_pool.trim()
+              ? args.resource_pool.trim()
+              : undefined;
+          const assignEv = { event: 'AssignWorker', worker_id: workerId, goal: built };
+          if (resourcePool) {
+            const rawCap =
+              args.pool_capacity === undefined || args.pool_capacity === null ? 1 : Number(args.pool_capacity);
+            if (!Number.isFinite(rawCap) || !Number.isInteger(rawCap) || rawCap < 1) {
+              throw new Error('egg_lease(assign): pool_capacity must be a positive integer >= 1');
+            }
+            const batch = [
+              assignEv,
+              {
+                event: 'AcquireResource',
+                worker_id: workerId,
+                pool: resourcePool,
+                capacity: Math.trunc(rawCap),
+              },
+            ];
+            await runEgg(root, ['append-batch', JSON.stringify(batch)]);
+          } else {
+            await runEgg(root, ['append', JSON.stringify(assignEv)]);
+          }
           persistedLeases[workerId] = built;
           writeJsonFile(leasesPath(root), persistedLeases);
         } else if (args.action === 'release') {

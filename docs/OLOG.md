@@ -1,32 +1,36 @@
-# The Egg Mind v6 Olog (Ontology + Algebra)
+# The Egg Mind v0.7.0 Olog (Ontology + Algebra)
 
-> **What this document is:** The formal and engineering specification of the **Egg Mind (v6)** working-memory calculus — implemented in Rust + `egglog 3.0.0` across the single unified kernel [`kernel/egg_mind.egg`](../kernel/egg_mind.egg) and [`src/engine.rs`](../src/engine.rs) (`EggMind`, `EggEvent`, `EggSnapshot`).
+> **What this document is:** The formal and engineering specification of the **Egg Mind (v0.7.0)** working-memory calculus — implemented in Rust + `egglog 3.0.0` across the single unified kernel [`kernel/egg_mind.egg`](../kernel/egg_mind.egg) and [`src/engine.rs`](../src/engine.rs) (`EggMind`, `EggEvent`, `EggSnapshot`).
 >
 > An **Olog** (*Ontology Log*) fuses two halves into one executable calculus:
-> 1. **Ontology** — the typed sorts (objects) and relations (arrows/facts) describing agents, artifacts, contracts, interfaces, worktrees, proofs, and goals.
-> 2. **Algebra** — the constructors, equational rewrites, semilattice merges, semiring propagation, congruence closure, cycle retirement, and cost-guided extraction that compress an entire multi-agent engineering run into a provably sound, budgeted `<= 1,500`-char frontier.
+> 1. **Ontology** — the typed sorts (objects) and relations (arrows/facts) describing agents, artifacts, contracts, interfaces, worktrees, replicates, metric roles, compute pools, proofs, and goals.
+> 2. **Algebra** — the constructors, equational rewrites, semilattice merges, semiring propagation, congruence closure, cycle retirement, empirical replicate envelopes, and cost-guided extraction that compress an entire multi-agent engineering or data-science run into a provably sound, budgeted `<= 1,500`-char frontier.
 
 ---
 
-## 1. Architecture Overview (7 Planes + v6 Cycle Algebra)
+## 1. Architecture Overview (Planes 1–8 + Cycle Algebra)
 
 ```mermaid
 flowchart TD
-    Events["Append-Only Event Log (state.jsonl)"] --> Cyc["v6 Cycle Algebra (SupersedePlan, RetractArtifact, TagExploreArtifact, RegisterInterface)"]
+    Events["Append-Only Event Log (state.jsonl)"] --> Cyc["Cycle Algebra (SupersedePlan, RetractArtifact, TagExploreArtifact, RegisterInterface)"]
     Cyc -->|"active plans, non-retracted facts"| P1["Plane 1: Trust, Facet Taint & Staleness"]
     Cyc --> P4["Plane 4: Pre-Spawn Protocol & Slot Verification"]
     Cyc --> P5["Plane 5: Patch Commutation & Sheaf Gluing"]
+    Cyc --> P8["Plane 8: Empirical DS & Replicate Algebra (Replicates, Metric Roles, ResolveHyp, Resource Pools, Lineage)"]
     P5 -->|"taints obstructed merges"| P1
+    P8 -->|"proxy-choice-metric / resource-contention"| P4
+    P8 -->|"replicate envelopes, MinSeeds/MaxSpread, ResolveHyp"| P3
     P1 -->|"earned status 0/1/2"| P2["Plane 2: Typed Refinement E-Graph & Epistemics"]
     P2 --> P6["Plane 6: Conservative K-Semiring & Liquid SLAs"]
     P2 --> P7["Plane 7: Algebraic Divide-and-Conquer"]
     P6 -->|"sla-infeasible raises epistemic-bad"| P2
-    P2 -->|"RefineTerm / RequireTerm / WantDepTerm"| P3["Plane 3: Dynamic Coordination (HTN & OpenBestOf)"]
+    P2 -->|"RefineTerm / RequireTerm / WantDepTerm"| P3["Plane 3: Dynamic Coordination (HTN, OpenBestOf & ResolveHyp)"]
     P7 -->|"active-term, pending-verify filter, leaves, integrate"| P3
     P3 --> Reach["Plane 7b: Cycle Reachability & Inactive Detection (plan_reach / inactive)"]
     Reach -->|"inactive-goal-lease / inactive-spec-submit"| P4
     P3 -->|"Frontier + Hazards Bitmask"| Snap["Budgeted Galois-Sound Snapshot (<= 1500 chars)"]
     Cyc -->|"Proven Interface Map"| Snap
+    P8 -->|"noise-floor warnings & effective_n"| Snap
     P4 --> Snap
     P5 --> Snap
     P6 --> Snap
@@ -48,8 +52,8 @@ flowchart TD
 | **`Hyp`** | Scoped scientific/engineering claims | `(ScopedHyp claim scope)` |
 | **`Choice`** | Competing architecture bakeoff identifier | `(ChoiceId String)` |
 | **`Dir`** | Optimization direction for `OpenBestOf` | `(Max)`, `(Min)` |
-| **`Pred`** | Multi-objective hard SLA predicates | `(Ge metric f64)`, `(Lt metric f64)`, `(PAndPred Pred Pred)` |
-| **`Goal`** | Coordination & lifecycle combinators | `(Done)`, `(Dead)`, `(Explore topic)`, `(HtnTask id)`, `(RefineTerm t)`, `(RequireTerm t tag pred)`, `(WantDepTerm t slot)`, `(Gate hyp k)`, `(GAnd a b)`, `(GOr a b)`, `(Fallback a b)`, `(OpenBestOf dir metric slot choice)`, `(Then a b)` |
+| **`Pred`** | Multi-objective hard SLA & replicate predicates | `(Ge metric f64)`, `(Le metric f64)`, `(Lt metric f64)`, `(MinSeeds metric i64)`, `(MaxSpread metric f64)`, `(PAndPred Pred Pred)` |
+| **`Goal`** | Coordination & lifecycle combinators | `(Done)`, `(Dead)`, `(Explore topic)`, `(HtnTask id)`, `(RefineTerm t)`, `(RequireTerm t tag pred)`, `(WantDepTerm t slot)`, `(Gate hyp k)`, `(ResolveHyp hyp k)`, `(GAnd a b)`, `(GOr a b)`, `(Fallback a b)`, `(OpenBestOf dir metric slot choice)`, `(Then a b)` |
 | **`K`** | Provenance semiring tokens | `(KZero)`, `(KOne)`, `(KTok art facet tier conf)`, `(KAdd K K)`, `(KMul K K)` |
 
 ### 2.2 Schema Graph (Core Typed Arrows / Relations)
@@ -79,11 +83,12 @@ erDiagram
 | **Trust & Taint** | `artifact-meta(art, author, sha)`, `uses`, `dep-uses`, `flawed`, `superseded-by(old, new, breaking)`, `check-pass`, `eval-perf`, `review-rejected` | `tainted-all`, `tainted-facet`, `stale`, `artifact-status(name) in {0,1,2}`, `artifact-verified`, `explore-verified`, `meets-pred`, `perf-sla-achieved`, `perf-sla-failed` (draft-inclusive) |
 | **Epistemics** | `eval-obs`, `lo`/`hi` on `Obs`, `assume-commute`, `raw-evidence`, `adjudicated` | `epistemic-bad(Term) in {0,1}`, `contradicted`, `perf-contradicted`, `suspect-impl`, `suspect-commute`, `sup-tier`/`ref-tier` |
 | **Coordination** | `root-goal`, `refines`, `candidate`, `htn-closed`, `choice-closed`, `branch-capped`, `worker-goal`, `want-sla` | `selected-winner(slot, art)`, `active(Goal)`, `worker-live`, `worker-orphaned`, `lease-conflict`, `frontier-*` |
-| **Protocol (Plane 4)** | `proto-step`, `proto-branch-proj`, `proto-wait`, `proto-ends` | `slot-bound`, `slot-wanted`, `proto-error(kind, target, detail)` — including v6 `inactive-goal-lease` & `inactive-spec-submit` |
+| **Protocol (Plane 4)** | `proto-step`, `proto-branch-proj`, `proto-wait`, `proto-ends`, `DeclareMetric`, `AcquireResource` | `slot-bound`, `slot-wanted`, `proto-error(kind, target, detail)` — including `inactive-goal-lease`, `inactive-spec-submit`, `proxy-choice-metric`, and `resource-contention` |
 | **Patch/Sheaf (Plane 5)** | `art-hunk`, `merge-pair`, `worktree-section` | `patch-conflict`, `gluing-obstruction`, `merge-ready`, `merge-blocked` |
 | **Semiring & Liquid (Plane 6)** | `art-conf`, `t-lat`/`t-mem`/`t-tput` (`lo`/`hi`), `liquid-sla` | `prov(Term)`, `k-tier`, `k-conf`, `term-prov-zero`, `sla-infeasible`, `liquid-subty-ok`, `choice-blocked`, `session-hazards` |
 | **Divide & Conquer (Plane 7)** | `spec-decomposed(spec_name, body)` | `term-is-composite`, `term-is-atomic`, `term-unleased`, `term-no-pending-verify`, `active-term`, `frontier-refine-leaf`, `frontier-integrate`, `undecomposed-contender` |
-| **v6 Cycle & Interfaces (Plane 7b)** | `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` | `plan-goal` (`plan_reach`), `inactive-goal`, `inactive-term` (`inactive`), `proven_interfaces` (`InterfaceCard` map keyed by `spec_name`) |
+| **Cycle & Interfaces (Plane 7b)** | `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` | `plan-goal` (`plan_reach`), `inactive-goal`, `inactive-term` (`inactive`), `proven_interfaces` (`InterfaceCard` map keyed by `spec_name`) |
+| **Empirical DS & Replicates (Plane 8)** | `RecordReplicateEval`, `DeclareMetric` (`Gold \| Proxy \| Diagnostic`, `noise_floor`, `min_sweep_points`), `UnifiedGoal::ResolveHyp`, `AcquireResource`, `RecordEvidence` (`run_id`, `seed`, `split_hash`) | Replicate envelope (`min`/`max`/`spread`/seed count) vs deterministic intersection, `Pred::MinSeeds`, `Pred::MaxSpread`, `proxy-choice-metric`, `resource-contention`, noise-floor warnings, `effective_n` lineage deduplication |
 
 ---
 
@@ -177,7 +182,7 @@ erDiagram
 | 1 | `2` (`0b000010`) | Contradiction or flaky perf (`contradicted`, `perf-contradicted`) | Yes (`## Contradictions`) |
 | 2 | `4` (`0b000100`) | Liquid SLA infeasible, `type-error`, or `sig-mismatch` | Yes (`## Liquid SLA / Type Errors`) |
 | 3 | `8` (`0b001000`) | `patch-conflict` or `gluing-obstruction` | Yes (`## Pre-Merge Obstructions`) |
-| 4 | `16` (`0b010000`) | Static `proto-error` (`slot-mismatch`, `role-violation`, `deadlock`, `unprojectable-branch`, `missing-pass`, `inactive-goal-lease`, `inactive-spec-submit`) | Yes (`## Protocol Errors`) |
+| 4 | `16` (`0b010000`) | Static `proto-error` (`slot-mismatch`, `role-violation`, `deadlock`, `unprojectable-branch`, `missing-pass`, `inactive-goal-lease`, `inactive-spec-submit`, `proxy-choice-metric`, `resource-contention`) | Yes (`## Protocol Errors`) |
 | 5 | `32` (`0b100000`) | `choice-blocked` (closed choice waiting on active contenders) | Yes (`## Blocked Closed Choices`) |
 
 ### Plane 7 — Algebraic Divide-and-Conquer (`decompose`, `dc_frontier`)
@@ -193,6 +198,30 @@ erDiagram
   - `undecomposed-contender(s)`: non-blocking advisory for active atomic `OpenBestOf` contenders.
 - **Leaf worker liveness:** `worker-goal(w, g)` where `g = RefineTerm(t)`, `g != $DONE`, `g != $DEAD`, `active-term(t)`, `status(t) < 2` => `worker-live(w)` (immune to `$DEAD` e-class contagion).
 - **`DecomposedAwareCostModel`:** Assigns cost `1_000_000` to `Spec` e-nodes inside `term-is-composite` e-classes so extraction always surfaces hybrid progress like `(Compose (Proven "mock_fleet_r2") (Spec (Atom "scheduler")))` instead of collapsing back to opaque `(Spec (Atom "contender_a"))`.
+
+### Plane 8 — Empirical Data-Science & Replicate Algebra (`v0.7.0`)
+
+Plane 8 extends Egg Mind's deterministic verification calculus with first-class algebraic primitives for stochastic ML/scientific experiments — preventing single-seed luck, proxy-metric gaming, GPU contention distortion, pseudo-replication, and false failures on valid negative results:
+
+- **Replicate Envelope Union vs. Deterministic Intersection (`RecordReplicateEval`, `Pred::MinSeeds`, `Pred::MaxSpread`):**
+  - Deterministic `RecordEvalPerf` merges repeated observations of the same deterministic benchmark by **interval intersection** (`lo = max`, `hi = min`) so conflicting claims raise `perf-contradicted`.
+  - Stochastic multi-seed `RecordReplicateEval` (`art_id`, `metric`, `value`, `replicate_key` e.g. `"seed=42"`, `run_id`, independent `actor != author`) merges distinct replicates by **envelope union** (`[min_i v_i, max_i v_i]`), preserving true cross-seed spread instead of falsely flagging seed variance as a contradiction.
+  - `Pred::MinSeeds(metric, n)` requires at least `n` distinct independent replicate keys (typically `>= 3`) before `RequireTerm` can advance, while `Pred::MaxSpread(metric, max_delta)` bounds the empirical envelope width (`max - min <= max_delta`).
+- **Metric Role Governance & Noise Floor (`DeclareMetric`):**
+  - `DeclareMetric { metric, role: Gold | Proxy | Diagnostic, noise_floor, min_sweep_points }` classifies every metric explicitly:
+    - **`Gold`**: canonical decision metric allowed in `OpenBestOf` choice settlement.
+    - **`Proxy` / `Diagnostic`**: fast monitors (e.g., kNN probe, train loss, auxiliary diagnostics) that must **never** decide winners. Targeting a `Proxy` or `Diagnostic` metric in `OpenBestOf` emits a hard `[proxy-choice-metric]` `proto-error` (Hazard Bit 4).
+  - **`noise_floor` warnings:** When contender scores or margins between competing approaches fall within the declared empirical `noise_floor` (or sweep cardinality falls below `min_sweep_points`), Egg Mind surfaces non-silenced noise-floor warnings so workers do not over-claim statistically indistinguishable lifts.
+- **First-Class Valid Negative / Null Results (`UnifiedGoal::ResolveHyp`):**
+  - Unlike `Gate(hyp, k)` (which reduces to `$DEAD` when a hypothesis is refuted), `ResolveHyp { hyp, min_tier }` reduces to **`$DONE`** as soon as the scoped hypothesis achieves sufficient uncontradicted evidence **either supporting OR refuting it** (or an explicit adjudication).
+  - Scientifically valid negative findings (e.g., *"dataset shard is unlearnable"* or *"scaling is flat across 10x compute"*) therefore complete cleanly instead of deadlocking or pushing agents to p-hack positive results.
+- **Exclusive Compute-Pool Leasing (`AcquireResource`):**
+  - `AcquireResource { worker_id, resource_pool, capacity }` claims a slot in a named compute pool (e.g., `resource_pool: "gpu0", capacity: 1`) alongside a worker lease.
+  - Compute-pool leases are **automatically released on `ReleaseWorker`** (including zero-token `subzero:turn-settled` cleanup).
+  - Concurrent active workers exceeding a pool's `capacity` emit a hard `[resource-contention]` `proto-error` (Hazard Bit 4), preventing parallel GPU contention from silently corrupting training curves or latency comparisons.
+- **Anti-Pseudo-Replication Evidence Lineage (`RecordEvidence` + `effective_n`):**
+  - `RecordEvidence` carries optional experimental lineage `(run_id, seed, split_hash)`.
+  - `egg_inspect` deduplicates evidence by independent experimental lineage to report **`effective_n`** alongside raw count — making pseudo-replication immediately visible (e.g., 16 slice rows from 2 training runs report `effective_n = 2`, never `n = 16`).
 
 ### v6 Cycle Algebra, Proven Interface Map & Budgeted Rendering
 

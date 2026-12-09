@@ -1,6 +1,6 @@
 [package]
 name = "egg-mind"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
 description = "Unified v6 egglog 3.0.0 algebraic memory, HTN coordination, and refinement engine for AI agent swarms"
 

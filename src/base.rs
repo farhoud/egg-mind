@@ -34,6 +34,10 @@ pub enum UnifiedGoal {
         hyp: Hyp,
         min_tier: i64,
     },
+    ResolveHyp {
+        hyp: Hyp,
+        min_tier: i64,
+    },
     And(Box<UnifiedGoal>, Box<UnifiedGoal>),
     Or(Box<UnifiedGoal>, Box<UnifiedGoal>),
     Fallback(Box<UnifiedGoal>, Box<UnifiedGoal>),
@@ -71,6 +75,9 @@ impl UnifiedGoal {
     }
     pub fn gate(hyp: Hyp, min_tier: i64) -> Self {
         Self::Gate { hyp, min_tier }
+    }
+    pub fn resolve_hyp(hyp: Hyp, min_tier: i64) -> Self {
+        Self::ResolveHyp { hyp, min_tier }
     }
     pub fn and(a: Self, b: Self) -> Self {
         Self::And(Box::new(a), Box::new(b))
@@ -162,6 +169,12 @@ pub enum UnifiedEvent {
         tier: i64,
         art_id: String,
         facet: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_hash: Option<String>,
     },
     RecordAdjudication {
         hyp: Hyp,
@@ -254,6 +267,22 @@ fn goal_mentions_htn(goal: &UnifiedGoal, target: &str) -> bool {
 // 3. Validated BaseState (Planes 1–3 Event State)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+pub(crate) struct EvidenceEntry {
+    pub ev_id: String,
+    pub hyp: Hyp,
+    pub polarity: Polarity,
+    pub tier: i64,
+    pub art_id: String,
+    pub facet: String,
+    #[allow(dead_code)]
+    pub run_id: Option<String>,
+    #[allow(dead_code)]
+    pub seed: Option<String>,
+    #[allow(dead_code)]
+    pub split_hash: Option<String>,
+}
+
 pub struct BaseState {
     pub root_idea: String,
     pub atom_sigs: BTreeMap<String, (TyExpr, TyExpr)>,
@@ -268,7 +297,7 @@ pub struct BaseState {
     pub(crate) ext_intervals: Vec<(TermExpr, String, f64, f64)>,
     pub(crate) eval_obs: Vec<(String, String, String)>,
     pub(crate) active_commutes: BTreeSet<(TermExpr, TermExpr)>,
-    pub(crate) evidence: Vec<(String, Hyp, Polarity, i64, String, String)>,
+    pub(crate) evidence: Vec<EvidenceEntry>,
     pub(crate) adjudications: Vec<(Hyp, Polarity, String)>,
     pub(crate) flaws: Vec<(String, String, String)>,
     pub(crate) supersedes: Vec<(String, String, bool)>,
@@ -428,9 +457,21 @@ impl BaseState {
                 tier,
                 art_id,
                 facet,
+                run_id,
+                seed,
+                split_hash,
             } => {
-                self.evidence
-                    .push((ev_id, hyp, polarity, tier, art_id, facet));
+                self.evidence.push(EvidenceEntry {
+                    ev_id,
+                    hyp,
+                    polarity,
+                    tier,
+                    art_id,
+                    facet,
+                    run_id,
+                    seed,
+                    split_hash,
+                });
                 Ok(())
             }
             UnifiedEvent::RecordAdjudication {

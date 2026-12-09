@@ -391,6 +391,65 @@ function termToDisplay(term) {
   return JSON.stringify(term);
 }
 
+function fmtNum(n) {
+  if (!Number.isFinite(n)) return String(n);
+  return String(Number(n.toFixed(6)));
+}
+
+function collectResolveHyps(goal, out) {
+  if (!goal || typeof goal !== 'object') return;
+  if (goal.ResolveHyp && goal.ResolveHyp.hyp && typeof goal.ResolveHyp.hyp.claim === 'string') {
+    const claim = goal.ResolveHyp.hyp.claim;
+    const scope = typeof goal.ResolveHyp.hyp.scope === 'string' && goal.ResolveHyp.hyp.scope
+      ? goal.ResolveHyp.hyp.scope
+      : 'global';
+    const minTier = Number.isFinite(Number(goal.ResolveHyp.min_tier)) ? Math.trunc(Number(goal.ResolveHyp.min_tier)) : 2;
+    const key = `${claim}@${scope}`;
+    const existing = out.get(key);
+    if (!existing || minTier > existing.min_tier) {
+      out.set(key, { claim, scope, min_tier: minTier });
+    }
+    return;
+  }
+  for (const field of ['Then', 'And', 'Or', 'Fallback']) {
+    if (Array.isArray(goal[field])) {
+      for (const child of goal[field]) collectResolveHyps(child, out);
+    }
+  }
+}
+
+function summarizeReplicateEnvelope(metric, obs) {
+  const vals = obs.map((o) => o.value).filter((v) => Number.isFinite(v));
+  const min = vals.length > 0 ? Math.min(...vals) : NaN;
+  const max = vals.length > 0 ? Math.max(...vals) : NaN;
+  const spread = vals.length > 0 ? max - min : NaN;
+  const seedKeys = new Set(obs.map((o) => o.replicate_key).filter(Boolean));
+  const seeds = seedKeys.size || obs.length;
+  const runKeys = new Set(
+    obs.map((o, idx) => (o.run_id ? `run:${o.run_id}` : `rep:${o.replicate_key || idx}`))
+  );
+  const effectiveN = runKeys.size;
+  return {
+    metric,
+    min,
+    max,
+    spread,
+    seeds,
+    rawObs: obs.length,
+    effectiveN,
+  };
+}
+
+function formatReplicateEnvelope(env, slaBound) {
+  const verdict = checkSlaPass(env.min, env.max, slaBound);
+  const tag = verdict === true ? ' PASS' : verdict === false ? ' FAIL' : '';
+  const pseudoFlag =
+    env.rawObs > env.effectiveN
+      ? ` [pseudo-replication: ${env.rawObs} obs > ${env.effectiveN} runs]`
+      : '';
+  return `${env.metric}=[${fmtNum(env.min)}..${fmtNum(env.max)}] (seeds=${env.seeds}, spread=${fmtNum(env.spread)}, effective_n = ${env.effectiveN} runs${pseudoFlag})${tag}`;
+}
+
 function truncateBlock(text, maxChars) {
   if (text.length <= maxChars) return text;
   if (maxChars <= 16) return text.slice(0, Math.max(1, maxChars - 1)) + '…';
@@ -427,10 +486,14 @@ export function formatInspectReport(
   const artifactOrder = [];
   const supersedesByNew = new Map();
   const slas = new Map();
+  const metricDecls = new Map();
   const evalPerfByArt = new Map();
+  const replicateEvalsByArt = new Map();
   const rejections = [];
   const flaws = [];
   const evidence = [];
+  const adjudications = new Map();
+  const resolveHyps = new Map();
 
   for (const ev of events) {
     if (ev.event === 'RegisterArtifact' && typeof ev.record?.id === 'string') {
@@ -489,12 +552,29 @@ export function formatInspectReport(
       if (a && typeof ev.topic === 'string') a.topics.add(ev.topic);
     } else if (ev.event === 'SetSla' && typeof ev.metric === 'string') {
       slas.set(ev.metric, { min_lo: Number(ev.min_lo), max_hi: Number(ev.max_hi) });
+    } else if (ev.event === 'DeclareMetric' && typeof ev.metric === 'string') {
+      metricDecls.set(ev.metric, {
+        metric: ev.metric,
+        role: typeof ev.role === 'string' && ev.role ? ev.role : 'Gold',
+        noise_floor: Number.isFinite(Number(ev.noise_floor)) ? Number(ev.noise_floor) : 0,
+        min_sweep_points: Number.isFinite(Number(ev.min_sweep_points)) ? Math.trunc(Number(ev.min_sweep_points)) : 0,
+      });
     } else if (ev.event === 'RecordEvalPerf' && typeof ev.art_id === 'string') {
       if (!evalPerfByArt.has(ev.art_id)) evalPerfByArt.set(ev.art_id, new Map());
       evalPerfByArt.get(ev.art_id).set(ev.metric, {
         metric: ev.metric,
         lo: Number(ev.lo),
         hi: Number(ev.hi),
+        actor: ev.actor || 'critic',
+      });
+    } else if (ev.event === 'RecordReplicateEval' && typeof ev.art_id === 'string' && typeof ev.metric === 'string') {
+      if (!replicateEvalsByArt.has(ev.art_id)) replicateEvalsByArt.set(ev.art_id, new Map());
+      const metricMap = replicateEvalsByArt.get(ev.art_id);
+      if (!metricMap.has(ev.metric)) metricMap.set(ev.metric, []);
+      metricMap.get(ev.metric).push({
+        value: Number(ev.value),
+        replicate_key: typeof ev.replicate_key === 'string' ? ev.replicate_key : '',
+        run_id: typeof ev.run_id === 'string' && ev.run_id.trim() ? ev.run_id.trim() : undefined,
         actor: ev.actor || 'critic',
       });
     } else if (ev.event === 'RejectReview' && typeof ev.art_id === 'string') {
@@ -521,7 +601,15 @@ export function formatInspectReport(
         tier: ev.tier ?? 2,
         art_id: ev.art_id || '',
         facet: ev.facet || '*',
+        run_id: typeof ev.run_id === 'string' && ev.run_id.trim() ? ev.run_id.trim() : undefined,
+        seed: typeof ev.seed === 'string' && ev.seed.trim() ? ev.seed.trim() : undefined,
+        split_hash: typeof ev.split_hash === 'string' && ev.split_hash.trim() ? ev.split_hash.trim() : undefined,
       });
+    } else if (ev.event === 'RecordAdjudication' && ev.hyp?.claim) {
+      const key = `${ev.hyp.claim}@${ev.hyp.scope || 'global'}`;
+      adjudications.set(key, ev.outcome || 'Supports');
+    } else if ((ev.event === 'AddRefinement' || ev.event === 'AddCandidate') && ev.subgoal) {
+      collectResolveHyps(ev.subgoal, resolveHyps);
     }
   }
 
@@ -557,15 +645,41 @@ export function formatInspectReport(
 
   const renderSlas = (secBudget) => {
     const slaEntries = [...slas.entries()];
+    const declEntries = [...metricDecls.values()];
     const perfRows = [];
     for (const [id, metricMap] of evalPerfByArt.entries()) {
       if (!matchesFilter(id, undefined)) continue;
       perfRows.push([id, [...metricMap.values()]]);
     }
-    if (slaEntries.length === 0 && perfRows.length === 0) {
+    const replicateRows = [];
+    for (const [id, metricMap] of replicateEvalsByArt.entries()) {
+      if (!matchesFilter(id, undefined)) continue;
+      const envelopes = [];
+      for (const [metric, obs] of metricMap.entries()) {
+        envelopes.push(summarizeReplicateEnvelope(metric, obs));
+      }
+      if (envelopes.length > 0) replicateRows.push([id, envelopes]);
+    }
+    if (
+      slaEntries.length === 0 &&
+      declEntries.length === 0 &&
+      perfRows.length === 0 &&
+      replicateRows.length === 0
+    ) {
       return sec === 'slas' ? '## SLAs & Eval Perf\n(none)' : '';
     }
     const lines = ['## SLAs & Eval Perf'];
+    if (declEntries.length > 0) {
+      const rolesStr = declEntries
+        .map((d) => {
+          const bits = [d.role];
+          if (d.noise_floor > 0) bits.push(`noise_floor=${fmtNum(d.noise_floor)}`);
+          if (d.min_sweep_points > 0) bits.push(`min_sweep_points=${d.min_sweep_points}`);
+          return `${d.metric} (${bits.join(', ')})`;
+        })
+        .join(', ');
+      lines.push(`- Metric Roles: ${rolesStr}`);
+    }
     if (slaEntries.length > 0) {
       const boundsStr = slaEntries
         .map(([m, b]) => `\`${m}\` ${formatSlaBound(b.min_lo, b.max_hi)}`)
@@ -580,6 +694,10 @@ export function formatInspectReport(
         return `${m.metric}=${valStr}${tag}`;
       });
       lines.push(`- \`${id}\`: ${parts.join(', ')}`);
+    }
+    for (const [id, envelopes] of replicateRows) {
+      const parts = envelopes.map((env) => formatReplicateEnvelope(env, slas.get(env.metric)));
+      lines.push(`- Replicates \`${id}\`: ${parts.join('; ')}`);
     }
     return truncateBlock(lines.join('\n'), secBudget);
   };
@@ -607,7 +725,8 @@ export function formatInspectReport(
     const harnessRows = Object.values(harnesses).filter(
       (h) => h && typeof h === 'object' && typeof h.id === 'string' && matchesFilter(h.id, undefined)
     );
-    if (filteredEv.length === 0 && harnessRows.length === 0) {
+    const resolveHypRows = !artFilter && !specFilter ? [...resolveHyps.values()] : [];
+    if (filteredEv.length === 0 && harnessRows.length === 0 && resolveHypRows.length === 0) {
       return sec === 'evidence' ? '## Evidence & Harnesses\n(none)' : '';
     }
     const lines = [`## Evidence & Harnesses (${filteredEv.length} evidence, ${harnessRows.length} harnesses)`];
@@ -616,9 +735,53 @@ export function formatInspectReport(
       const evNote = h.oracle_evidence ? ` — ${h.oracle_evidence}` : '';
       lines.push(`- Harness \`${h.id}\` (${ov})${evNote}`);
     }
+    for (const rh of resolveHypRows) {
+      const key = `${rh.claim}@${rh.scope}`;
+      let maxSup = 0;
+      let maxRef = 0;
+      for (const e of evidence) {
+        if (e.claim !== rh.claim || e.scope !== rh.scope) continue;
+        const art = e.art_id ? artifacts.get(e.art_id) : undefined;
+        if (art?.retracted) continue;
+        const t = Number(e.tier || 0);
+        if (e.polarity === 'Refutes') maxRef = Math.max(maxRef, t);
+        else maxSup = Math.max(maxSup, t);
+      }
+      const adj = adjudications.get(key);
+      let verdict;
+      if (adj) {
+        verdict = `ADJUDICATED: ${String(adj).toUpperCase()}`;
+      } else if (maxSup >= rh.min_tier && maxRef >= rh.min_tier) {
+        verdict = `CONTESTED (supports T${maxSup}, refutes T${maxRef})`;
+      } else if (maxSup >= rh.min_tier) {
+        verdict = `RESOLVED: SUPPORTED (T${maxSup} >= T${rh.min_tier})`;
+      } else if (maxRef >= rh.min_tier) {
+        verdict = `RESOLVED: REFUTED (T${maxRef} >= T${rh.min_tier})`;
+      } else {
+        verdict = `OPEN (supports T${maxSup}, refutes T${maxRef}, needs T${rh.min_tier})`;
+      }
+      lines.push(`- ResolveHyp \`${rh.claim}\` (${rh.scope}, min_tier=T${rh.min_tier}): ${verdict}`);
+    }
+    const hasAnyRunId = filteredEv.some((e) => Boolean(e.run_id));
+    if (hasAnyRunId) {
+      const distinctRunKeys = new Set(
+        filteredEv.map((e, idx) => (e.run_id ? `run:${e.run_id}` : `ev:${e.ev_id || idx}`))
+      );
+      const distinctRuns = distinctRunKeys.size;
+      const sharedNote =
+        filteredEv.length > distinctRuns
+          ? ` (${filteredEv.length} entries; shared run_id detected)`
+          : ` (${filteredEv.length} entries)`;
+      lines.push(`- Lineage: effective_n = ${distinctRuns} distinct runs${sharedNote}`);
+    }
     for (const e of filteredEv) {
+      const linBits = [];
+      if (e.run_id) linBits.push(`run_id=${e.run_id}`);
+      if (e.seed) linBits.push(`seed=${e.seed}`);
+      if (e.split_hash) linBits.push(`split_hash=${e.split_hash}`);
+      const linStr = linBits.length ? ` {${linBits.join(', ')}}` : '';
       lines.push(
-        `- [${e.polarity} T${e.tier}] \`${e.art_id}\` (${e.scope}): ${e.claim}`
+        `- [${e.polarity} T${e.tier}] \`${e.art_id}\` (${e.scope}): ${e.claim}${linStr}`
       );
     }
     return truncateBlock(lines.join('\n'), secBudget);
@@ -659,6 +822,13 @@ export function formatInspectReport(
         })
         .join(', ');
       lines.push(`- Eval Perf: ${perfStr}`);
+    }
+    const repMap = replicateEvalsByArt.get(a.id);
+    if (repMap && repMap.size > 0) {
+      const repStr = [...repMap.entries()]
+        .map(([metric, obs]) => formatReplicateEnvelope(summarizeReplicateEnvelope(metric, obs), slas.get(metric)))
+        .join('; ');
+      lines.push(`- Replicates: ${repStr}`);
     }
     const artFlaws = flaws.filter((f) => f.art_id === a.id);
     if (artFlaws.length > 0) {
@@ -906,6 +1076,7 @@ export function resolveLeaseGoal(root, target, legacyGoal) {
         if (specName) return { RefineTerm: { SpecAtom: specName } };
       }
       if (prefix === 'explore' && rest) return { Explore: rest };
+      if (prefix === 'hyp' && rest) return { ResolveHyp: { hyp: { claim: rest, scope: 'global' }, min_tier: 2 } };
       if (prefix === 'htn' && rest) return { HtnTask: rest };
       if (prefix === 'refine' && rest) return { RefineTerm: parseTermExpr(rest) };
       if (prefix === 'want_dep' && rest) {

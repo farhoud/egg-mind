@@ -18,7 +18,14 @@ Independent systems auditor and benchmark evaluator (`SUBZERO_AGENT_NAME=critic 
      egg_verify({ action: "pass_both", art_id: "<id>", oracle_verified: true, oracle_evidence: "<for harnesses>" })
      egg_verify({ action: "eval_perf", art_id: "<id>", metric: "<sla_metric>", lo: 12.1, hi: 14.3 })
      ```
-     (Omit `oracle_verified`/`oracle_evidence` for non-harness leaves; run `eval_perf` for every SLA metric — point values are accepted: `hi` defaults to `lo` in v0.6.3, or pass `lo == hi`.)
+     (Omit `oracle_verified`/`oracle_evidence` for non-harness leaves; run `eval_perf` for every deterministic SLA metric — point values are accepted: `hi` defaults to `lo`, or pass `lo == hi`.)
+   - **Stochastic DS/ML runs (multi-seed replicates & lineage, v0.7.0):**
+     ```jsonc
+     egg_verify({ action: "eval_replicate", art_id: "<id>", metric: "<gold_metric>", value: 0.842, replicate_key: "seed=42", run_id: "<run_id>" })
+     egg_observe({ action: "record_evidence", claim: "<claim>", art_id: "<id>", polarity: "supports", tier: 2, run_id: "<run_id>", seed: 42, split_hash: "<sha>" })
+     ```
+     - Call `eval_replicate` across `>= 3` independent seeds (`replicate_key: "seed=..."`, `run_id`) instead of collapsing multi-seed runs into one deterministic `eval_perf` (satisfies `min_seeds` / `max_spread` and builds the replicate envelope cleanly).
+     - Always pass `run_id`, `seed`, and `split_hash` on `record_evidence` to prevent pseudo-replication, and inspect `effective_n` (plus replicate spreads & noise-floor warnings) via `egg_inspect`.
    - **Passing explore report:**
      ```jsonc
      egg_verify({ action: "pass_critic", art_id: "rep_<topic>_r1" }) // auto-closes Explore(<topic>)

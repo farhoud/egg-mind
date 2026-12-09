@@ -53,7 +53,8 @@ const ROLE_INVARIANTS = Object.freeze({
     '- Call `egg_interfaces()` and `egg_inspect()` first to inspect exported contracts, SLAs, prior rejections, and flaws instead of scraping `.egg-memory/`.',
     '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone.',
     '- On test/benchmark harnesses (`kind="harness"`), verify all active SLA bounds are simultaneously satisfiable and pass `oracle_verified: true` with `oracle_evidence`.',
-    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `reject`) or `egg_observe(action="flag_flaw")`.',
+    '- For multi-seed stochastic benchmarks, use `egg_verify(action="eval_replicate")` with `replicate_key` / `run_id`.',
+    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`.',
   ].join('\n'),
 
   worker: [

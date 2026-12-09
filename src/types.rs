@@ -29,11 +29,31 @@ pub enum Dir {
     Min,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MetricRole {
+    #[default]
+    Gold,
+    Proxy,
+    Diagnostic,
+}
+
+impl MetricRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MetricRole::Gold => "gold",
+            MetricRole::Proxy => "proxy",
+            MetricRole::Diagnostic => "diagnostic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Pred {
     Ge(String, f64),
     Lt(String, f64),
     Le(String, f64),
+    MinSeeds(String, i64),
+    MaxSpread(String, f64),
     And(Box<Pred>, Box<Pred>),
 }
 
@@ -46,6 +66,12 @@ impl Pred {
     }
     pub fn le(metric: impl Into<String>, thresh: f64) -> Self {
         Self::Le(metric.into(), thresh)
+    }
+    pub fn min_seeds(metric: impl Into<String>, n: i64) -> Self {
+        Self::MinSeeds(metric.into(), n)
+    }
+    pub fn max_spread(metric: impl Into<String>, max_delta: f64) -> Self {
+        Self::MaxSpread(metric.into(), max_delta)
     }
     pub fn and(a: Pred, b: Pred) -> Self {
         Self::And(Box::new(a), Box::new(b))

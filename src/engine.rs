@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{
     BaseState, UnifiedEvent, UnifiedFrontier, UnifiedGoal, WatchedTermView,
 };
-use crate::types::{CheckKind, Dir, Pred, RootStatus, TermExpr, TyExpr};
+use crate::types::{CheckKind, Dir, MetricRole, Pred, RootStatus, TermExpr, TyExpr};
 
 const KERNEL_EGG: &str = include_str!("../kernel/egg_mind.egg");
 
@@ -136,6 +136,31 @@ pub enum EggEvent {
         #[serde(default)]
         signature: String,
     },
+    // Plane 8: Empirical Data-Science & Replicate Algebra
+    RecordReplicateEval {
+        art_id: String,
+        metric: String,
+        value: f64,
+        replicate_key: String,
+        #[serde(default)]
+        run_id: Option<String>,
+        actor: String,
+        harness_art: String,
+    },
+    DeclareMetric {
+        metric: String,
+        #[serde(default)]
+        role: MetricRole,
+        #[serde(default)]
+        noise_floor: f64,
+        #[serde(default)]
+        min_sweep_points: i64,
+    },
+    AcquireResource {
+        worker_id: String,
+        pool: String,
+        capacity: i64,
+    },
 }
 
 impl From<UnifiedEvent> for EggEvent {
@@ -165,6 +190,22 @@ pub struct TermProvView {
     pub tier: i64,
     pub confidence: f64,
     pub poisoned_zero: bool,
+}
+
+fn serialize_pair_map<S, V>(
+    map: &BTreeMap<(String, String), V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    V: Serialize,
+{
+    use serde::ser::SerializeMap;
+    let mut m = serializer.serialize_map(Some(map.len()))?;
+    for ((a, b), v) in map {
+        m.serialize_entry(&format!("{a}:{b}"), v)?;
+    }
+    m.end()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +251,13 @@ pub struct EggSnapshot {
     pub undecomposed_contenders: BTreeSet<String>,
     // v6 Proven Interface Map (keyed by spec_name)
     pub proven_interfaces: BTreeMap<String, InterfaceCard>,
+    // Plane 8: Empirical Data-Science & Replicate Algebra
+    #[serde(serialize_with = "serialize_pair_map")]
+    pub replicate_envelopes: BTreeMap<(String, String), (f64, f64, i64, i64)>,
+    pub metric_specs: BTreeMap<String, (MetricRole, f64, i64)>,
+    pub ds_warnings: Vec<String>,
+    pub resolved_hyps: BTreeMap<String, String>,
+    pub active_resources: BTreeMap<String, Vec<String>>,
     pub session_hazards: i64,
     pub elapsed_ms: f64,
 }
@@ -760,6 +808,28 @@ impl EggSnapshot {
             }
         }
 
+        if !self.ds_warnings.is_empty() && out.len().saturating_add(40) < max_chars {
+            out.push_str("\n## DS Warnings\n");
+            for w in self.ds_warnings.iter().take(2) {
+                let line = trunc_oneline(w, 110);
+                out.push_str(&format!("- {line}\n"));
+            }
+            if self.ds_warnings.len() > 2 {
+                out.push_str(&format!("- (+{} more)\n", self.ds_warnings.len() - 2));
+            }
+        }
+
+        if !self.resolved_hyps.is_empty() && out.len().saturating_add(40) < max_chars {
+            out.push_str("\n## Resolved Hypotheses\n");
+            for (hyp, outcome) in self.resolved_hyps.iter().take(4) {
+                let line = trunc_oneline(&format!("`{hyp}` -> {outcome}"), 110);
+                out.push_str(&format!("- {line}\n"));
+            }
+            if self.resolved_hyps.len() > 4 {
+                out.push_str(&format!("- (+{} more)\n", self.resolved_hyps.len() - 4));
+            }
+        }
+
         if !self.term_provenance.is_empty() && out.len().saturating_add(40) < max_chars {
             out.push_str("\n## Watched Provenance\n");
             for (name, pv) in self.term_provenance.iter().take(3) {
@@ -834,6 +904,8 @@ fn intern_pred(fs: &mut FullState<'_, '_>, pred: &Pred) -> Result<Value, EggErro
         Pred::Ge(m, v) => fs.add("Ge", (m.as_str(), *v)),
         Pred::Lt(m, v) => fs.add("Lt", (m.as_str(), *v)),
         Pred::Le(m, v) => fs.add("Le", (m.as_str(), *v)),
+        Pred::MinSeeds(m, n) => fs.add("MinSeeds", (m.as_str(), *n)),
+        Pred::MaxSpread(m, d) => fs.add("MaxSpread", (m.as_str(), *d)),
         Pred::And(a, b) => {
             let va = intern_pred(fs, a)?;
             let vb = intern_pred(fs, b)?;
@@ -864,6 +936,10 @@ fn intern_goal(fs: &mut FullState<'_, '_>, goal: &UnifiedGoal) -> Result<Value, 
         UnifiedGoal::Gate { hyp, min_tier } => {
             let vh = fs.add("ScopedHyp", (hyp.claim.as_str(), hyp.scope.as_str()))?;
             fs.add("Gate", (vh, *min_tier))
+        }
+        UnifiedGoal::ResolveHyp { hyp, min_tier } => {
+            let vh = fs.add("ScopedHyp", (hyp.claim.as_str(), hyp.scope.as_str()))?;
+            fs.add("ResolveHyp", (vh, *min_tier))
         }
         UnifiedGoal::And(a, b) => {
             let va = intern_goal(fs, a)?;
@@ -1080,6 +1156,65 @@ pub fn validate_event_for_append(ev: &EggEvent) -> Result<(), String> {
             validate_art_id("art2", art2)?;
             Ok(())
         }
+        EggEvent::RecordReplicateEval {
+            art_id,
+            metric,
+            value,
+            replicate_key,
+            harness_art,
+            ..
+        } => {
+            validate_art_id("art_id", art_id)?;
+            validate_art_id("harness_art", harness_art)?;
+            if metric.trim().is_empty() {
+                return Err("RecordReplicateEval requires non-empty metric".into());
+            }
+            if !value.is_finite() {
+                return Err(format!(
+                    "invalid RecordReplicateEval value {value}: must be finite"
+                ));
+            }
+            if replicate_key.trim().is_empty() {
+                return Err("RecordReplicateEval requires non-empty replicate_key".into());
+            }
+            Ok(())
+        }
+        EggEvent::DeclareMetric {
+            metric,
+            noise_floor,
+            min_sweep_points,
+            ..
+        } => {
+            if metric.trim().is_empty() {
+                return Err("DeclareMetric requires non-empty metric".into());
+            }
+            if !noise_floor.is_finite() || *noise_floor < 0.0 {
+                return Err(format!(
+                    "invalid DeclareMetric noise_floor {noise_floor}: must be finite and >= 0"
+                ));
+            }
+            if *min_sweep_points < 0 {
+                return Err(format!(
+                    "invalid DeclareMetric min_sweep_points {min_sweep_points}: must be >= 0"
+                ));
+            }
+            Ok(())
+        }
+        EggEvent::AcquireResource {
+            worker_id,
+            pool,
+            capacity,
+        } => {
+            if worker_id.trim().is_empty() || pool.trim().is_empty() {
+                return Err("AcquireResource requires non-empty worker_id and pool".into());
+            }
+            if *capacity < 1 {
+                return Err(format!(
+                    "invalid AcquireResource capacity {capacity}: must be >= 1"
+                ));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1137,6 +1272,8 @@ fn diagnose_pred_failures(
     pred: &Pred,
     perf_lo: &HashMap<(String, String), f64>,
     perf_hi: &HashMap<(String, String), f64>,
+    rep_envelopes: &BTreeMap<(String, String), (f64, f64, i64, i64)>,
+    metric_specs: &BTreeMap<String, (MetricRole, f64, i64)>,
     out: &mut Vec<String>,
 ) {
     let push_unique = |out: &mut Vec<String>, s: String| {
@@ -1146,8 +1283,8 @@ fn diagnose_pred_failures(
     };
     match pred {
         Pred::And(a, b) => {
-            diagnose_pred_failures(art, a, perf_lo, perf_hi, out);
-            diagnose_pred_failures(art, b, perf_lo, perf_hi, out);
+            diagnose_pred_failures(art, a, perf_lo, perf_hi, rep_envelopes, metric_specs, out);
+            diagnose_pred_failures(art, b, perf_lo, perf_hi, rep_envelopes, metric_specs, out);
         }
         Pred::Ge(m, thresh) => {
             let key = (art.to_string(), m.clone());
@@ -1191,6 +1328,50 @@ fn diagnose_pred_failures(
                 _ => push_unique(out, format!("missing eval_perf: {m}")),
             }
         }
+        Pred::MinSeeds(m, min_n) => {
+            let key = (art.to_string(), m.clone());
+            match rep_envelopes.get(&key) {
+                Some(&(_lo, _hi, seeds, _runs)) => {
+                    if seeds < *min_n {
+                        push_unique(
+                            out,
+                            format!("fails MinSeeds({m}, {min_n}): seeds={seeds}"),
+                        );
+                    }
+                }
+                None => push_unique(out, format!("fails MinSeeds({m}, {min_n}): seeds=0")),
+            }
+        }
+        Pred::MaxSpread(m, max_d) => {
+            let key = (art.to_string(), m.clone());
+            match rep_envelopes.get(&key) {
+                Some(&(lo, hi, _seeds, _runs)) => {
+                    let spread = hi - lo;
+                    if spread > *max_d {
+                        push_unique(
+                            out,
+                            format!("fails MaxSpread({m}, {max_d:?}): spread={spread:.4}"),
+                        );
+                    }
+                }
+                None => push_unique(out, format!("missing replicate_eval: {m}")),
+            }
+        }
+    }
+    if let Pred::Ge(m, _) | Pred::Lt(m, _) | Pred::Le(m, _) = pred {
+        if let Some(&(_, _, min_sp)) = metric_specs.get(m) {
+            if min_sp > 0 {
+                let key = (art.to_string(), m.clone());
+                if let Some(&(_, _, seeds, _)) = rep_envelopes.get(&key) {
+                    if seeds < min_sp {
+                        push_unique(
+                            out,
+                            format!("replicates({m})={seeds} < min_sweep_points({min_sp})"),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1221,6 +1402,10 @@ pub struct EggMind {
     explore_tags: BTreeSet<(String, String)>,
     // v6 Proven Interface Map (keyed by (art_id, file))
     interfaces: BTreeMap<(String, String), InterfaceCard>,
+    // Plane 8: Empirical Data-Science & Replicate Algebra
+    replicate_evals: Vec<(String, String, f64, String, Option<String>, String, String)>,
+    metric_specs: BTreeMap<String, (MetricRole, f64, i64)>,
+    worker_resources: BTreeMap<String, BTreeMap<String, i64>>,
 }
 
 impl EggMind {
@@ -1243,6 +1428,9 @@ impl EggMind {
             retracted_artifacts: BTreeMap::new(),
             explore_tags: BTreeSet::new(),
             interfaces: BTreeMap::new(),
+            replicate_evals: Vec::new(),
+            metric_specs: BTreeMap::new(),
+            worker_resources: BTreeMap::new(),
         }
     }
 
@@ -1252,6 +1440,9 @@ impl EggMind {
                 if let UnifiedEvent::Init { root_idea } = &inner {
                     *self = Self::new(root_idea.clone());
                     return Ok(());
+                }
+                if let UnifiedEvent::ReleaseWorker { worker_id } = &inner {
+                    self.worker_resources.remove(worker_id);
                 }
                 self.base.apply(inner)
             }
@@ -1464,6 +1655,77 @@ impl EggMind {
                 );
                 Ok(())
             }
+            EggEvent::RecordReplicateEval {
+                art_id,
+                metric,
+                value,
+                replicate_key,
+                run_id,
+                actor,
+                harness_art,
+            } => {
+                if metric.trim().is_empty() {
+                    return Err("RecordReplicateEval requires non-empty metric".into());
+                }
+                if !value.is_finite() {
+                    return Err(format!("invalid replicate eval value {value}: must be finite"));
+                }
+                if replicate_key.trim().is_empty() {
+                    return Err("RecordReplicateEval requires non-empty replicate_key".into());
+                }
+                self.replicate_evals.push((
+                    art_id,
+                    metric,
+                    value,
+                    replicate_key,
+                    run_id,
+                    actor,
+                    harness_art,
+                ));
+                Ok(())
+            }
+            EggEvent::DeclareMetric {
+                metric,
+                role,
+                noise_floor,
+                min_sweep_points,
+            } => {
+                if metric.trim().is_empty() {
+                    return Err("DeclareMetric requires non-empty metric".into());
+                }
+                if !noise_floor.is_finite() || noise_floor < 0.0 {
+                    return Err(format!(
+                        "invalid DeclareMetric noise_floor {noise_floor}: must be finite and >= 0"
+                    ));
+                }
+                if min_sweep_points < 0 {
+                    return Err(format!(
+                        "invalid DeclareMetric min_sweep_points {min_sweep_points}: must be >= 0"
+                    ));
+                }
+                self.metric_specs
+                    .insert(metric, (role, noise_floor, min_sweep_points));
+                Ok(())
+            }
+            EggEvent::AcquireResource {
+                worker_id,
+                pool,
+                capacity,
+            } => {
+                if worker_id.trim().is_empty() || pool.trim().is_empty() {
+                    return Err("AcquireResource requires non-empty worker_id and pool".into());
+                }
+                if capacity < 1 {
+                    return Err(format!(
+                        "invalid AcquireResource capacity {capacity}: must be >= 1"
+                    ));
+                }
+                self.worker_resources
+                    .entry(worker_id)
+                    .or_default()
+                    .insert(pool, capacity);
+                Ok(())
+            }
         }
     }
 
@@ -1618,11 +1880,11 @@ impl EggMind {
         for id in self.base.artifacts.keys() {
             art_facets.entry(id.clone()).or_default().insert("*".into());
         }
-        for (_, _, _, _, art_id, f) in &self.base.evidence {
+        for ev in &self.base.evidence {
             art_facets
-                .entry(art_id.clone())
+                .entry(ev.art_id.clone())
                 .or_default()
-                .insert(f.clone());
+                .insert(ev.facet.clone());
         }
         for (art_id, f, _) in &self.base.flaws {
             art_facets
@@ -1631,6 +1893,12 @@ impl EggMind {
                 .insert(f.clone());
         }
         for (art_id, m, _, _, _, _) in &self.base.eval_perfs {
+            art_facets
+                .entry(art_id.clone())
+                .or_default()
+                .insert(m.clone());
+        }
+        for (art_id, m, _, _, _, _, _) in &self.replicate_evals {
             art_facets
                 .entry(art_id.clone())
                 .or_default()
@@ -1773,17 +2041,27 @@ impl EggMind {
                 let vb = intern_term(&mut fs, b)?;
                 assert_rel(&mut fs, "assume-commute", (va, vb))?;
             }
-            for (ev_id, hyp, pol, tier, art_id, f) in &self.base.evidence {
-                if self.retracted_artifacts.contains_key(art_id) {
+            for ev in &self.base.evidence {
+                if self.retracted_artifacts.contains_key(&ev.art_id) {
                     continue;
                 }
-                let hv = fs.add("ScopedHyp", (hyp.claim.as_str(), hyp.scope.as_str()))?;
-                hyp_val_map.insert(hv, (hyp.claim.clone(), hyp.scope.clone()));
-                let av = fs.add("ArtId", art_id.as_str())?;
+                let hv = fs.add(
+                    "ScopedHyp",
+                    (ev.hyp.claim.as_str(), ev.hyp.scope.as_str()),
+                )?;
+                hyp_val_map.insert(hv, (ev.hyp.claim.clone(), ev.hyp.scope.clone()));
+                let av = fs.add("ArtId", ev.art_id.as_str())?;
                 assert_rel(
                     &mut fs,
                     "raw-evidence",
-                    (ev_id.as_str(), hv, *pol as i64, *tier, av, f.as_str()),
+                    (
+                        ev.ev_id.as_str(),
+                        hv,
+                        ev.polarity as i64,
+                        ev.tier,
+                        av,
+                        ev.facet.as_str(),
+                    ),
                 )?;
             }
             for (hyp, outcome, meta) in &self.base.adjudications {
@@ -1909,6 +2187,11 @@ impl EggMind {
                 let _sp = intern_term(&mut fs, &TermExpr::SpecAtom(spec_name.clone()))?;
                 let vb = intern_term(&mut fs, body)?;
                 assert_rel(&mut fs, "spec-decomposed", (spec_name.as_str(), vb))?;
+            }
+            // --- Plane 8 inputs: metric roles & noise floors ---
+            for (metric, (role, nf, _min_sp)) in &self.metric_specs {
+                assert_rel(&mut fs, "metric-role", (metric.as_str(), role.as_str()))?;
+                assert_rel(&mut fs, "metric-noise-floor", (metric.as_str(), *nf))?;
             }
             Ok(())
         })
@@ -2041,6 +2324,71 @@ impl EggMind {
         })
         .map_err(|e| format!("re-read tainted-facet: {e}"))?;
 
+        // Plane 8: Aggregate valid, independent (actor != author), untainted replicate evals
+        // deduplicated by replicate_key (latest value per unique (art_id, metric, replicate_key)).
+        let mut rep_by_key: BTreeMap<(String, String), BTreeMap<String, (f64, Option<String>)>> =
+            BTreeMap::new();
+        for (art_id, metric, value, replicate_key, run_id, actor, harness_art) in
+            &self.replicate_evals
+        {
+            let Some(art) = self.base.artifacts.get(art_id) else {
+                continue;
+            };
+            if self.retracted_artifacts.contains_key(art_id) || tainted_all.contains(art_id) {
+                continue;
+            }
+            if tainted_facets.contains(&(art_id.clone(), metric.clone()))
+                || tainted_facets.contains(&(art_id.clone(), "*".to_string()))
+            {
+                continue;
+            }
+            if actor == &art.author {
+                continue;
+            }
+            if !self.base.artifacts.contains_key(harness_art)
+                || self.retracted_artifacts.contains_key(harness_art)
+                || tainted_all.contains(harness_art)
+            {
+                continue;
+            }
+            rep_by_key
+                .entry((art_id.clone(), metric.clone()))
+                .or_default()
+                .insert(replicate_key.clone(), (*value, run_id.clone()));
+        }
+
+        let mut replicate_envelopes: BTreeMap<(String, String), (f64, f64, i64, i64)> =
+            BTreeMap::new();
+        for ((art_id, metric), entries) in rep_by_key {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut rep_lo = f64::INFINITY;
+            let mut rep_hi = f64::NEG_INFINITY;
+            let mut distinct_runs: HashSet<&str> = HashSet::new();
+            for (val, run_id) in entries.values() {
+                if *val < rep_lo {
+                    rep_lo = *val;
+                }
+                if *val > rep_hi {
+                    rep_hi = *val;
+                }
+                if let Some(rid) = run_id.as_deref() {
+                    let trimmed = rid.trim();
+                    if !trimmed.is_empty() {
+                        distinct_runs.insert(trimmed);
+                    }
+                }
+            }
+            let rep_count = entries.len() as i64;
+            let unique_runs = if distinct_runs.is_empty() {
+                rep_count
+            } else {
+                distinct_runs.len() as i64
+            };
+            replicate_envelopes.insert((art_id, metric), (rep_lo, rep_hi, rep_count, unique_runs));
+        }
+
         eg.update(|mut fs| {
             for &(v1, v2) in &all_merge_pairs {
                 if !conflicted_pairs.contains(&(v1, v2)) {
@@ -2049,6 +2397,22 @@ impl EggMind {
                 if !obstructed_pairs.contains(&(v1, v2)) {
                     assert_rel(&mut fs, "sheaf-glued", (v1, v2))?;
                 }
+            }
+            for ((art_id, metric), &(rep_lo, rep_hi, rep_count, unique_runs)) in
+                &replicate_envelopes
+            {
+                assert_rel(
+                    &mut fs,
+                    "rep-envelope",
+                    (
+                        art_id.as_str(),
+                        metric.as_str(),
+                        rep_lo,
+                        rep_hi,
+                        rep_count,
+                        unique_runs,
+                    ),
+                )?;
             }
             Ok(())
         })
@@ -2185,8 +2549,18 @@ impl EggMind {
 
         let mut all_goal_eclasses: HashSet<Value> = HashSet::new();
         for ctor in [
-            "Explore", "HtnTask", "RefineTerm", "RequireTerm", "WantDepTerm", "Gate", "GAnd",
-            "GOr", "Fallback", "OpenBestOf", "Then",
+            "Explore",
+            "HtnTask",
+            "RefineTerm",
+            "RequireTerm",
+            "WantDepTerm",
+            "Gate",
+            "ResolveHyp",
+            "GAnd",
+            "GOr",
+            "Fallback",
+            "OpenBestOf",
+            "Then",
         ] {
             eg.constructor_enodes(ctor, |e| {
                 all_goal_eclasses.insert(e.eclass);
@@ -2323,6 +2697,22 @@ impl EggMind {
         })
         .map_err(|e| format!("read implements for phase5c: {e}"))?;
 
+        // Plane 8: Exclusive compute-pool leasing & contention check
+        let mut active_resources: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut pool_capacity: BTreeMap<String, i64> = BTreeMap::new();
+        for (worker_id, pools) in &self.worker_resources {
+            for (pool, &cap) in pools {
+                active_resources
+                    .entry(pool.clone())
+                    .or_default()
+                    .push(worker_id.clone());
+                pool_capacity
+                    .entry(pool.clone())
+                    .and_modify(|c| *c = (*c).min(cap))
+                    .or_insert(cap);
+            }
+        }
+
         eg.update(|mut fs| {
             for (w, g) in &worker_goals_5c {
                 if Some(*g) != done_val
@@ -2357,6 +2747,20 @@ impl EggMind {
                             ),
                         )?;
                     }
+                }
+            }
+            for (pool, holders) in &active_resources {
+                let cap = pool_capacity.get(pool).copied().unwrap_or(1);
+                let n = holders.len() as i64;
+                if cap >= 1 && n > cap {
+                    let detail = format!(
+                        "{n} active workers exceed pool capacity {cap} (compute/wall-clock parity violated)"
+                    );
+                    assert_rel(
+                        &mut fs,
+                        "proto-error",
+                        ("resource-contention", pool.as_str(), detail.as_str()),
+                    )?;
                 }
             }
             Ok(())
@@ -2510,6 +2914,32 @@ impl EggMind {
             hyp_tiers.entry(key).or_insert((0, 0)).1 = eg.value_to_base::<i64>(e.output);
         })
         .map_err(|e| format!("read ref-tier: {e}"))?;
+
+        let mut valid_adjudications: HashMap<Value, i64> = HashMap::new();
+        eg.constructor_enodes("valid-adjudicated", |e| {
+            valid_adjudications.insert(e.children[0], eg.value_to_base::<i64>(e.children[1]));
+        })
+        .map_err(|e| format!("read valid-adjudicated: {e}"))?;
+
+        let mut resolved_hyps: BTreeMap<String, String> = BTreeMap::new();
+        eg.constructor_enodes("ResolveHyp", |e| {
+            if Some(e.eclass) == done_val {
+                let hv = e.children[0];
+                let min_tier = eg.value_to_base::<i64>(e.children[1]);
+                let (c, s) = resolve_hyp(hv);
+                let key = format!("{c}@{s}");
+                let (sup, ref_t) = hyp_tiers.get(&key).copied().unwrap_or((0, 0));
+                let verdict = match valid_adjudications.get(&hv).copied() {
+                    Some(1) => format!("SUPPORTED (tier={})", sup.max(min_tier)),
+                    Some(2) => format!("REFUTED (tier={})", ref_t.max(min_tier)),
+                    _ if sup >= min_tier && ref_t < min_tier => format!("SUPPORTED (tier={sup})"),
+                    _ if ref_t >= min_tier && sup < min_tier => format!("REFUTED (tier={ref_t})"),
+                    _ => format!("RESOLVED (tier={min_tier})"),
+                };
+                resolved_hyps.insert(key, verdict);
+            }
+        })
+        .map_err(|e| format!("read ResolveHyp: {e}"))?;
 
         let mut selected_winners = BTreeMap::new();
         eg.constructor_enodes("selected-winner", |e| {
@@ -3001,6 +3431,8 @@ impl EggMind {
                                                 pred,
                                                 &perf_lo_map,
                                                 &perf_hi_map,
+                                                &replicate_envelopes,
+                                                &self.metric_specs,
                                                 &mut failures,
                                             );
                                             if failures.is_empty() {
@@ -3102,6 +3534,77 @@ impl EggMind {
             );
         }
 
+        // Plane 8: Extract DS diagnostics (noise-floor & sweep points)
+        let mut choice_metric: HashMap<Value, String> = HashMap::new();
+        eg.constructor_enodes("OpenBestOf", |e| {
+            let metric = eg.value_to_base::<egglog::sort::S>(e.children[1]).0;
+            choice_metric.insert(e.children[3], metric);
+        })
+        .map_err(|e| format!("read OpenBestOf for ds_warnings: {e}"))?;
+
+        let mut choice_art_scores: HashMap<Value, BTreeMap<String, f64>> = HashMap::new();
+        eg.constructor_enodes("candidate-score", |e| {
+            let cv = e.children[0];
+            if let Some(art_id) = val_to_art_id.get(&e.children[1]) {
+                let sc = eg.value_to_base::<egglog::sort::F>(e.children[2]).0.0;
+                choice_art_scores
+                    .entry(cv)
+                    .or_default()
+                    .entry(art_id.clone())
+                    .and_modify(|cur| {
+                        if sc > *cur {
+                            *cur = sc;
+                        }
+                    })
+                    .or_insert(sc);
+            }
+        })
+        .map_err(|e| format!("read candidate-score for ds_warnings: {e}"))?;
+
+        let mut ds_warnings: Vec<String> = Vec::new();
+        let mut choice_warnings: BTreeMap<String, String> = BTreeMap::new();
+        for (cv, art_scores) in &choice_art_scores {
+            if art_scores.len() < 2 {
+                continue;
+            }
+            let Some(choice_name) = choice_val_to_name.get(cv) else {
+                continue;
+            };
+            let Some(metric) = choice_metric.get(cv) else {
+                continue;
+            };
+            let Some(&(_role, nf, _min_sp)) = self.metric_specs.get(metric) else {
+                continue;
+            };
+            if nf <= 0.0 {
+                continue;
+            }
+            let mut scores: Vec<f64> = art_scores.values().copied().collect();
+            scores.sort_by(|a, b| b.total_cmp(a));
+            let gap = scores[0] - scores[1];
+            if gap < nf {
+                choice_warnings.insert(
+                    choice_name.clone(),
+                    format!(
+                        "Choice '{choice_name}' margin ({gap:.4}) on '{metric}' is below noise_floor ({nf:.4})"
+                    ),
+                );
+            }
+        }
+        ds_warnings.extend(choice_warnings.into_values());
+
+        for ((art_id, metric), &(_lo, _hi, rep_count, _runs)) in &replicate_envelopes {
+            if let Some(&(_role, _nf, min_sp)) = self.metric_specs.get(metric) {
+                if min_sp > 0 && rep_count < min_sp {
+                    ds_warnings.push(format!(
+                        "Artifact '{art_id}' on '{metric}' has {rep_count} replicate(s) < min_sweep_points ({min_sp})"
+                    ));
+                }
+            }
+        }
+
+        let metric_specs = self.metric_specs.clone();
+
         Ok(EggSnapshot {
             root_status,
             root_expr,
@@ -3140,6 +3643,11 @@ impl EggMind {
             frontier_integrate,
             undecomposed_contenders,
             proven_interfaces,
+            replicate_envelopes,
+            metric_specs,
+            ds_warnings,
+            resolved_hyps,
+            active_resources,
             session_hazards,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })

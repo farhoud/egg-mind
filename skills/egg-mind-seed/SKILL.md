@@ -60,17 +60,17 @@ Always define **one** self-contained shared harness spec (`Unit -> EvalEnv` / `U
   - Ephemeral ports (`port=0`) + `try/finally` process-group teardown (zero leaked servers/ports).
   - Deterministic seeded workloads + adversarial fault/saturation/cancellation injection.
 - **Data Science Track (`eval_harness`):**
-  - Frozen, reproducible split generator matching the actual data structure (**temporal split** for time series, **group split** for user/patient/device entities, **stratified** for imbalanced labels—never naive random split when leakage is possible).
+  - Frozen, reproducible split generator matching the actual data structure (**temporal split** for time series, **group split** for user/patient/device entities, **stratified** for imbalanced labels—never naive random split when leakage is possible) with a canonical `split_hash` recorded on every run.
   - Leak-free preprocessing contract (scalers/encoders/imputers fit strictly inside train folds).
-  - Single canonical scoring script + deterministic seeds + fixed held-out test set untouched during feature/hyperparameter tuning.
+  - Single canonical scoring script + explicit multi-seed protocol (`>= 3` seeds) + fixed held-out test set untouched during feature/hyperparameter tuning + step-matched compute budgets (or exclusive GPU access) so parallel contention never distorts comparisons.
 
 ### 2. Mandatory Oracle / Baseline Feasibility Gate (`oracle_verified: true`)
 Always include a **Feasibility Gate** section in `.agents/egg-mind/seed.md` that the critic must verify *before* any contender is built:
 - **Developer Track (Oracle Feasibility Gate):** Include an idealized/reference oracle test proving **all target SLAs are simultaneously satisfiable** on the exact benchmark harness, with strict measurement isolation (e.g., measure component overhead strictly excluding injected backend stalls; never hardcode a single target replica in cancellation tests).
 - **Data Science Track (Baseline & Leakage Gate):** Before approving the harness, the critic MUST verify:
   1. **Automated Leakage Tests Pass:** shuffled-target sanity check scores near random chance; zero train/test entity or timestamp overlap; no post-outcome/future columns in features.
-  2. **Verified Simple Baseline:** a fast, transparent baseline (or the existing model on `main`) runs end-to-end and establishes the real floor contenders must beat.
-  3. **Achievability Check:** target metrics, runtime budget, and memory budget are mathematically well-defined and feasible on the actual dataset.
+  2. **Verified Simple Baseline & Empirical Noise Floor:** a fast, transparent baseline (or the existing model on `main`) runs across multiple seeds (`>= 3`) to establish both the real floor contenders must beat and the empirical **noise floor** (seed-to-seed variance) separating real lift from noise.
+  3. **Achievability & Metric-Role Check:** target metrics, runtime/step budget, and memory budget are mathematically well-defined and feasible on the actual dataset, with **gold** decision metrics clearly separated from fast **proxy** or **diagnostic** monitors.
 
 ### 3. Safe, Non-Gameable SLA Design (Avoiding Algebraic Boundary Traps)
 Translate the user's goals into **3–5 crisp numeric SLAs**:
@@ -80,6 +80,12 @@ Translate the user's goals into **3–5 crisp numeric SLAs**:
 - **Recommended SLA templates:**
   - *Developer:* `tests_passed >= 10`, `<failure>_rate_pct <= 0.0` (`op: "le"`), `p95_overhead_ms <= 25`, `<primary_speedup_or_throughput> >= <floor>`.
   - *Data Science:* `leakage_checks_passed >= 5`, `cv_<primary_metric> >= <baseline + lift>` (or `<=` for RMSE/MAE/log-loss), `calibration_ece <= 0.05` (if probabilistic) or `worst_slice_<metric> >= <floor>`, `inference_p95_ms <= <budget>`.
+- **Data Science / ML Plane-8 Guardrails (`egg-mind` v0.7.0 — silently wire into `kickoff.md`):**
+  - **Metric roles & noise floor:** Declare `metrics` roles (`gold` vs `proxy` vs `diagnostic`) + empirical `noise_floor` (and optional `min_sweep_points`) so fast proxy monitors (e.g., kNN probes, train loss, subsampled val proxy) can **never** be used as a `best_of` winner metric (`[proxy-choice-metric]`) and sub-noise lifts are surfaced automatically.
+  - **Multi-seed replicate algebra:** For stochastic ML training/eval, require critic multi-seed `eval_replicate` (`replicate_key: "seed=..."`, `run_id`) and include `min_seeds` (`>= 3`) + `max_spread` checks in `sla_checks` instead of trusting a single-seed `eval_perf` score.
+  - **First-class negative/null findings (`resolve_hyp`):** For open scientific hypotheses where **refuting** a hypothesis (e.g., *"dataset shard is unlearnable"* or *"scaling is flat"*) is a valid, completed finding, compile a `resolve_hyp` step in `egg_plan_workflow` so either a proven confirmation or a proven refutation resolves to `$DONE`.
+  - **Compute isolation (`resource_pool`):** Whenever parallel GPU/compute contention could distort training curves or latency comparisons, wire `resource_pool` + `pool_capacity: 1` on `egg_lease` (or enforce step-matched training budgets instead of wall-clock budgets).
+  - **Anti-pseudo-replication lineage:** Require `(run_id, seed, split_hash)` on `record_evidence` so repeated slices/cells from the same training run never inflate effective sample size (`16 cells from 2 runs != n=16`; critic audits `effective_n` via `egg_inspect`).
 
 ### 4. Genuine Exploration Lenses (3–4 Orthogonal Angles)
 Design 3–4 genuinely orthogonal `parallel_explore` topics grounded in the user's real docs/code/dataset:
@@ -121,6 +127,7 @@ Read `.agents/egg-mind/seed.md` (and any referenced project docs, code, or datas
 - shared spec `<harness_spec> : Unit -> <EnvType>`
 - final spec `<final_spec> : Unit -> <VerifiedType>`
 - the target SLAs from `.agents/egg-mind/seed.md` (`<metric_1>`, `<metric_2>`, `<metric_3>`, `<metric_4>` — use inclusive `op: "le"` for `<= 0.0` or upper-bound `sla_checks`, never strict `lt` on `0.0`).
+- *(Data Science / ML track only)* `metrics` declarations separating `gold` vs `proxy` vs `diagnostic` roles with empirical `noise_floor` (so proxy monitors like kNN/train-loss can never be used as `best_of` winner metrics).
 
 Plan `cycle_1` in ONE `egg_plan_workflow` call:
 1. `parallel_explore` with <3-4> distinct lenses:
@@ -128,13 +135,18 @@ Plan `cycle_1` in ONE `egg_plan_workflow` call:
    - `<lens_2>`: <focused research question>
    - `<lens_3>`: <focused research question>
    - `<lens_4>`: <focused research question>
-2. `best_of` (`choice: "<choice_name>"`, `slot: "<winner_slot>"`, `metric: "<primary_metric>"`, `dir: "<max|min>"`).
-3. `want_dep` (`term: "spec:<final_spec>"`, `slot: "<winner_slot>"`).
+2. *(Data Science / ML open-hypothesis tracks, when applicable)* `resolve_hyp` (`claim: "<falsifiable_hypothesis>"`, `scope: "<scope>"`, `min_tier: 2`) when **refuting** a hypothesis (e.g., unlearnable shard or flat scaling) is a valid completed finding.
+3. `best_of` (`choice: "<choice_name>"`, `slot: "<winner_slot>"`, `metric: "<primary_gold_metric>"`, `dir: "<max|min>"`).
+4. `want_dep` (`term: "spec:<final_spec>"`, `slot: "<winner_slot>"`).
 
 Project milestones:
 - **Explore:** Fan out `explorer` workers in parallel (`key` + `wait_for: "any"`), have `critic` audit all reports, and shortlist 3 genuinely distinct contenders split into 2–3 focused leaves (`<= 250–400 LOC` each) sharing `shared_deps: ["<harness_spec>"]`.
 - **Feasibility-Gated Harness:** Build `<harness_spec>` ONCE (`kind: "harness"`), have `critic` prove the Oracle/Baseline Feasibility Gate passes (`oracle_verified: true`), and merge it into `main` before building contender leaves.
 - **Leaves -> Integrate -> Common Cross-Eval -> Winner:** Dispatch one `builder` per `leaf:<stage>` (builders always commit inside their worktree—never work directly on `main`; use `base: "<prev_task_id>"` for fresh-context continuations), verify every leaf + integration with `critic` (including a common-benchmark / common-split cross-evaluation across all 3 contenders), settle `<choice_name>`, integrate the winner into `<final_spec>`, and verify until `egg_next_step` reports `Done`.
+- *(Data Science / ML track only — Plane 8 empirical guardrails):*
+  - Include `min_seeds` (`>= 3`) and `max_spread` predicates in contender `sla_checks`; have `critic` record per-seed results with `egg_verify({ action: "eval_replicate", art_id, metric, value, replicate_key: "seed=...", run_id })` instead of 1-seed `eval_perf`.
+  - Pass `resource_pool` + `pool_capacity: 1` on `egg_lease` (or enforce step-matched training budgets instead of wall-clock budgets) whenever parallel GPU/compute contention could distort training comparisons.
+  - Pass `(run_id, seed, split_hash)` on `egg_observe({ action: "record_evidence", ... })` to prevent pseudo-replication (`16 cells from 2 runs != n=16`), and audit `effective_n` via `egg_inspect`.
 ```
 
 3. Present a concise summary of `.agents/egg-mind/seed.md` (SLAs, harness gate, exploration lenses) and ask the user how they want to launch:
@@ -149,5 +161,6 @@ Project milestones:
 - [ ] Existing repo docs/plans/code/datasets were inspected and referenced directly (no artificial `SEED_IDEA.md` required).
 - [ ] Zero egglog/Olog jargon leaked into `.agents/egg-mind/seed.md` or user questions.
 - [ ] Every SLA metric is bare `snake_case`, numeric, independently verifiable, and uses `op: "le"` for `<= 0.0` bounds.
+- [ ] For Data Science / ML tracks, `kickoff.md` wires `metrics` roles (`gold`/`proxy`/`diagnostic` + `noise_floor`), multi-seed `eval_replicate` + `min_seeds`/`max_spread`, `resolve_hyp` (if open hypothesis), `resource_pool`/`pool_capacity: 1` (if GPU/compute contention applies), and `(run_id, seed, split_hash)` on `record_evidence`.
 - [ ] Shared harness + Oracle/Baseline Feasibility Gate are mandatory before contender work.
 - [ ] `.agents/egg-mind/kickoff.md` is ready to run directly via `/egg start` with zero copy-paste.

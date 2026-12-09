@@ -1455,7 +1455,7 @@ async function testQFleetReplayHandlesZeroStarvation() {
 // ============================================================================
 async function testV061Fixes() {
   const pkg = JSON.parse(readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.6.3', 'package.json version must be 0.6.3');
+  assert.equal(pkg.version, '0.7.0', 'package.json version must be 0.7.0');
   assert.deepEqual(pkg.pi, { extensions: ['./index.mjs'], skills: ['../../skills'] });
 
   const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v061-'));
@@ -2618,6 +2618,364 @@ async function testV063Fixes() {
   }
 }
 
+// ============================================================================
+// Suite 10: v0.7.0 Plane 8 — Empirical Data-Science & Replicate Algebra
+// ============================================================================
+async function testV070Plane8EmpiricalDS() {
+  // 1. Unit tests for v0.7.0 DSL helpers (`min_seeds`, `max_spread`, `resolve_hyp`, critic invariants)
+  assert.deepEqual(buildPred({ metric: 'downstream_auc', op: 'min_seeds', value: 3 }), {
+    MinSeeds: ['downstream_auc', 3],
+  });
+  assert.deepEqual(buildPred({ min_seeds: { metric: 'downstream_auc', value: 3 } }), {
+    MinSeeds: ['downstream_auc', 3],
+  });
+  assert.deepEqual(buildPred({ metric: 'downstream_auc', op: 'max_spread', value: 0.05 }), {
+    MaxSpread: ['downstream_auc', 0.05],
+  });
+  assert.deepEqual(buildPred({ max_spread: { metric: 'downstream_auc', value: 0.05 } }), {
+    MaxSpread: ['downstream_auc', 0.05],
+  });
+  assert.throws(() => buildPred({ metric: 'downstream_auc', op: 'min_seeds', value: 0 }), /positive integer >= 1/);
+  assert.throws(() => buildPred({ metric: 'downstream_auc', op: 'min_seeds', value: 1.5 }), /positive integer >= 1/);
+  assert.throws(() => buildPred({ metric: 'downstream_auc', op: 'max_spread', value: -0.01 }), /finite number >= 0/);
+  assert.deepEqual(
+    buildChecksPred(
+      [
+        { metric: 'downstream_auc', op: 'ge', value: 0.75 },
+        { metric: 'downstream_auc', op: 'min_seeds', value: 3 },
+        { metric: 'downstream_auc', op: 'max_spread', value: 0.05 },
+      ],
+      'test_v070'
+    ),
+    {
+      And: [
+        { And: [{ Ge: ['downstream_auc', 0.75] }, { MinSeeds: ['downstream_auc', 3] }] },
+        { MaxSpread: ['downstream_auc', 0.05] },
+      ],
+    }
+  );
+  assert.deepEqual(
+    buildGoal({ type: 'resolve_hyp', claim: 'semi_hard_beats_ntxent', scope: 'contrastive_bench', min_tier: 2 }),
+    { ResolveHyp: { hyp: { claim: 'semi_hard_beats_ntxent', scope: 'contrastive_bench' }, min_tier: 2 } }
+  );
+  assert.deepEqual(
+    buildGoal({ kind: 'resolve_hyp', claim: 'null_result_claim' }),
+    { ResolveHyp: { hyp: { claim: 'null_result_claim', scope: 'global' }, min_tier: 2 } }
+  );
+  const criticInv = buildRoleInvariants('critic');
+  assert.match(criticInv, /eval_replicate/);
+  assert.match(criticInv, /replicate_key/);
+  assert.ok(criticInv.length < 900, `critic role invariants should stay tight (<900 chars), got ${criticInv.length}`);
+
+  // 2. Proxy metric proto-error + egg_init(metrics) + egg_plan(declare_metric)
+  const proxyRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v070-proxy-'));
+  try {
+    const { pi, tools } = makeMockPi();
+    const ctx = { cwd: proxyRoot, hasUI: false };
+    pi._handlers.get('session_start')?.({}, ctx);
+
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'contrastive_proxy_check',
+      slas: [{ metric: 'downstream_auc', min_lo: 0.75 }],
+      metrics: [
+        { metric: 'downstream_auc', role: 'gold', noise_floor: 0.0173, min_sweep_points: 3 },
+        { metric: 'knn_top1', role: 'proxy' },
+      ],
+    });
+
+    await call(tools, ctx, 'egg_plan', {
+      action: 'declare_metric',
+      metric: 'val_proxy_loss',
+      role: 'Proxy',
+      noise_floor: 0.005,
+    });
+
+    const proxySnap = await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'best_of', choice: 'bad_proxy_choice', slot: 'best_proxy', metric: 'val_proxy_loss', dir: 'min' },
+      ],
+    });
+    assert.match(proxySnap, /proxy-choice-metric/, 'OpenBestOf on Proxy metric must trigger [proxy-choice-metric]');
+
+    const slasInspect = await call(tools, ctx, 'egg_inspect', { section: 'slas' });
+    assert.match(slasInspect, /Metric Roles:/);
+    assert.match(slasInspect, /downstream_auc \(Gold, noise_floor=0\.0173, min_sweep_points=3\)/);
+    assert.match(slasInspect, /knn_top1 \(Proxy\)/);
+    assert.match(slasInspect, /val_proxy_loss \(Proxy, noise_floor=0\.005\)/);
+  } finally {
+    clearSubzeroEnv();
+    rmSync(proxyRoot, { recursive: true, force: true });
+  }
+
+  // 3. Multi-seed eval_replicate (`semi_hard` collapses on seed 2, `nt_xent` stable) + min_seeds & max_spread + resource_pool contention
+  const repRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v070-rep-'));
+  try {
+    const { pi, tools } = makeMockPi();
+    const ctx = { cwd: repRoot, hasUI: false };
+    pi._handlers.get('session_start')?.({}, ctx);
+
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'contrastive_loss_bench',
+      slas: [{ metric: 'downstream_auc', min_lo: 0.70 }],
+      metrics: [
+        { metric: 'downstream_auc', role: 'gold', noise_floor: 0.0173 },
+        { metric: 'knn_top1', role: 'proxy' },
+      ],
+    });
+
+    await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'best_of', choice: 'loss_fn', slot: 'best_loss', metric: 'downstream_auc', dir: 'max' },
+      ],
+    });
+
+    await call(tools, ctx, 'egg_add_contender', {
+      choice: 'loss_fn',
+      approach_id: 'semi_hard',
+      dom: 'Unit',
+      cod: 'Encoder',
+      sla_checks: [
+        { metric: 'downstream_auc', op: 'ge', value: 0.75 },
+        { metric: 'downstream_auc', op: 'min_seeds', value: 3 },
+        { metric: 'downstream_auc', op: 'max_spread', value: 0.05 },
+      ],
+    });
+
+    await call(tools, ctx, 'egg_add_contender', {
+      choice: 'loss_fn',
+      approach_id: 'nt_xent',
+      dom: 'Unit',
+      cod: 'Encoder',
+      sla_checks: [
+        { metric: 'downstream_auc', op: 'ge', value: 0.75 },
+        { metric: 'downstream_auc', op: 'min_seeds', value: 3 },
+        { metric: 'downstream_auc', op: 'max_spread', value: 0.05 },
+      ],
+    });
+
+    // Resource pool contention test: 2 concurrent workers acquiring gpu:0 (capacity=1)
+    const lease1 = await call(tools, ctx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_gpu_1',
+      target: 'contender:loss_fn:semi_hard',
+      resource_pool: 'gpu:0',
+      pool_capacity: 1,
+    });
+    assert.doesNotMatch(lease1, /resource-contention/, 'single worker on capacity=1 pool must not contend');
+
+    const lease2 = await call(tools, ctx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_gpu_2',
+      target: 'contender:loss_fn:nt_xent',
+      resource_pool: 'gpu:0',
+      pool_capacity: 1,
+    });
+    assert.match(lease2, /resource-contention/, '2 concurrent workers on capacity=1 gpu:0 must emit [resource-contention]');
+
+    const leaseReleased = await call(tools, ctx, 'egg_lease', {
+      action: 'release',
+      worker_id: 'w_gpu_1',
+    });
+    assert.doesNotMatch(leaseReleased, /resource-contention/, 'releasing worker 1 must clear [resource-contention]');
+    await call(tools, ctx, 'egg_lease', { action: 'release', worker_id: 'w_gpu_2' });
+
+    // Submit & verify both contenders
+    await call(tools, ctx, 'egg_submit', {
+      id: 'semi_hard_v1',
+      author: 'builder_sh',
+      implements: 'spec:loss_fn__semi_hard',
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'semi_hard_v1', actor: 'critic' });
+
+    await call(tools, ctx, 'egg_submit', {
+      id: 'nt_xent_v1',
+      author: 'builder_nx',
+      implements: 'spec:loss_fn__nt_xent',
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'nt_xent_v1', actor: 'critic' });
+
+    // Record 3 seeds for semi_hard (seed 2 collapses -> spread=0.33 > 0.05, fails MaxSpread)
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'semi_hard_v1',
+      metric: 'downstream_auc',
+      value: 0.84,
+      replicate_key: 'seed=0',
+      run_id: 'sh_run_0',
+      actor: 'critic',
+    });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'semi_hard_v1',
+      metric: 'downstream_auc',
+      value: 0.83,
+      replicate_key: 'seed=1',
+      run_id: 'sh_run_1',
+      actor: 'critic',
+    });
+    const afterSemiHard = await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'semi_hard_v1',
+      metric: 'downstream_auc',
+      value: 0.51,
+      replicate_key: 'seed=2',
+      run_id: 'sh_run_2',
+      actor: 'critic',
+    });
+    assert.doesNotMatch(afterSemiHard, /Flaky|perf-contradicted/i, 'distinct seeds must NOT trigger perf-contradicted');
+
+    // Record 3 seeds for nt_xent (stable: 0.80, 0.81, 0.79 -> spread=0.02 <= 0.05; test `lo` alias on seed=2!)
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'nt_xent_v1',
+      metric: 'downstream_auc',
+      value: 0.80,
+      replicate_key: 'seed=0',
+      run_id: 'nx_run_0',
+      actor: 'critic',
+    });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'nt_xent_v1',
+      metric: 'downstream_auc',
+      value: 0.81,
+      replicate_key: 'seed=1',
+      run_id: 'nx_run_1',
+      actor: 'critic',
+    });
+    const afterNtXent = await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'nt_xent_v1',
+      metric: 'downstream_auc',
+      lo: 0.79,
+      replicate_key: 'seed=2',
+      run_id: 'nx_run_2',
+      actor: 'critic',
+    });
+    assert.doesNotMatch(afterNtXent, /Flaky|perf-contradicted/i, 'nt_xent replicates must have zero perf-contradicted');
+
+    // Also record pseudo-replicated proxy observations sharing one run_id on semi_hard_v1 to verify egg_inspect warning
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'semi_hard_v1',
+      metric: 'knn_top1',
+      value: 0.90,
+      replicate_key: 'fold=0',
+      run_id: 'shared_proxy_run',
+      actor: 'critic',
+    });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_replicate',
+      art_id: 'semi_hard_v1',
+      metric: 'knn_top1',
+      value: 0.91,
+      replicate_key: 'fold=1',
+      run_id: 'shared_proxy_run',
+      actor: 'critic',
+    });
+
+    // Close choice: semi_hard fails MaxSpread (and Ge on collapsed seed 2), blocking until capped; then nt_xent wins cleanly!
+    const sChoiceBlocked = await call(tools, ctx, 'egg_close', {
+      action: 'close_choice',
+      choice: 'loss_fn',
+    });
+    assert.match(
+      sChoiceBlocked,
+      /semi_hard_v1.*fails MaxSpread\(downstream_auc, 0\.05\): spread=0\.3300/,
+      'semi_hard must explicitly fail MaxSpread(downstream_auc, 0.05)'
+    );
+    assert.doesNotMatch(sChoiceBlocked, /Flaky|perf-contradicted/i);
+
+    // Disqualify collapsed semi_hard via cap_branch -> nt_xent wins cleanly -> Root status = Done!
+    const sChoiceDone = await call(tools, ctx, 'egg_close', {
+      action: 'cap_branch',
+      target: 'contender:loss_fn:semi_hard',
+    });
+    assert.match(sChoiceDone, /"best_loss": "nt_xent_v1"/, 'stable nt_xent must win after disqualifying collapsed semi_hard');
+    assert.match(sChoiceDone, /Root status : \*\*Done\*\*/);
+    assert.doesNotMatch(sChoiceDone, /Flaky|perf-contradicted/i);
+
+    // Inspect replicate envelopes + effective_n + pseudo-replication flag
+    const slasReport = await call(tools, ctx, 'egg_inspect', { section: 'slas' });
+    assert.match(slasReport, /Metric Roles: downstream_auc \(Gold, noise_floor=0\.0173\), knn_top1 \(Proxy\)/);
+    assert.match(slasReport, /Replicates `semi_hard_v1`:/);
+    assert.match(slasReport, /downstream_auc=\[0\.51\.\.0\.84\] \(seeds=3, spread=0\.33, effective_n = 3 runs\)/);
+    assert.match(slasReport, /knn_top1=\[0\.9\.\.0\.91\] \(seeds=2, spread=0\.01, effective_n = 1 runs \[pseudo-replication: 2 obs > 1 runs\]\)/);
+    assert.match(slasReport, /Replicates `nt_xent_v1`:/);
+    assert.match(slasReport, /downstream_auc=\[0\.79\.\.0\.81\] \(seeds=3, spread=0\.02, effective_n = 3 runs\) PASS/);
+  } finally {
+    clearSubzeroEnv();
+    rmSync(repRoot, { recursive: true, force: true });
+  }
+
+  // 4. `resolve_hyp` workflow step completing cleanly to Done on Tier-2 REFUTATION + record_evidence lineage & effective_n
+  const hypRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v070-hyp-'));
+  try {
+    const { pi, tools } = makeMockPi();
+    const ctx = { cwd: hypRoot, hasUI: false };
+    pi._handlers.get('session_start')?.({}, ctx);
+
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'hypothesis_study',
+    });
+
+    const hypPlan = await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { type: 'resolve_hyp', claim: 'semi_hard_beats_ntxent', scope: 'contrastive_bench', min_tier: 2 },
+      ],
+    });
+    assert.match(hypPlan, /`hyp:semi_hard_beats_ntxent`/, 'resolve_hyp must register hyp:<claim> handle');
+
+    await call(tools, ctx, 'egg_submit', {
+      id: 'ablation_report_v1',
+      author: 'explorer',
+      kind: 'report',
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'ablation_report_v1', actor: 'critic' });
+
+    const refutedSnap = await call(tools, ctx, 'egg_observe', {
+      action: 'record_evidence',
+      ev_id: 'ev_refute_1',
+      claim: 'semi_hard_beats_ntxent',
+      scope: 'contrastive_bench',
+      polarity: 'refutes',
+      tier: 2,
+      art_id: 'ablation_report_v1',
+      run_id: 'ablation_run_42',
+      seed: '42',
+      split_hash: 'sha256_split_v1',
+    });
+    assert.match(refutedSnap, /Root status : \*\*Done\*\*/, 'ResolveHyp must complete cleanly to Done on Tier-2 refutation');
+
+    // Add a second evidence observation sharing the same run_id to verify effective_n = 1 distinct runs
+    await call(tools, ctx, 'egg_observe', {
+      action: 'record_evidence',
+      ev_id: 'ev_refute_2',
+      claim: 'semi_hard_beats_ntxent',
+      scope: 'contrastive_bench',
+      polarity: 'refutes',
+      tier: 2,
+      art_id: 'ablation_report_v1',
+      run_id: 'ablation_run_42',
+      seed: '42',
+      split_hash: 'sha256_split_v1',
+    });
+
+    const evInspect = await call(tools, ctx, 'egg_inspect', { section: 'evidence' });
+    assert.match(evInspect, /ResolveHyp `semi_hard_beats_ntxent` \(contrastive_bench, min_tier=T2\): RESOLVED: REFUTED/);
+    assert.match(evInspect, /effective_n = 1 distinct runs.*shared run_id/);
+    assert.match(evInspect, /run_id=ablation_run_42, seed=42, split_hash=sha256_split_v1/);
+
+    const allInspect = await call(tools, ctx, 'egg_inspect', { section: 'all' });
+    assert.match(allInspect, /ResolveHyp `semi_hard_beats_ntxent`/);
+  } finally {
+    clearSubzeroEnv();
+    rmSync(hypRoot, { recursive: true, force: true });
+  }
+
+  console.log('PASS [Suite 10]: v0.7.0 Plane 8 (DeclareMetric Gold/Proxy, [proxy-choice-metric], eval_replicate + MinSeeds/MaxSpread, ResolveHyp refutation -> Done, AcquireResource [resource-contention], RecordEvidence lineage & effective_n)');
+}
+
 await testV4Compatibility();
 await testDivideAndConquer();
 await testValidationAndAndCombinator();
@@ -2627,4 +2985,5 @@ await testQFleetReplayHandlesZeroStarvation();
 await testV061Fixes();
 await testV062Features();
 await testV063Fixes();
+await testV070Plane8EmpiricalDS();
 console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');
