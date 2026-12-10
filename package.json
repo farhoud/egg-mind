@@ -1,0 +1,29 @@
+{
+  "name": "egg-mind-pi",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Algebraic e-graph working memory for Pi and subzero swarms (Rust/egglog 3.0 kernel, 13 tools, /egg commands, and role skills).",
+  "keywords": [
+    "pi-package",
+    "egglog",
+    "subzero",
+    "multi-agent"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/pi/index.mjs"
+    ],
+    "skills": [
+      "./skills/egg-mind-seed",
+      "./skills/egg-mind-coordinator"
+    ]
+  },
+  "scripts": {
+    "postinstall": "node scripts/ensure-bin.mjs",
+    "build:bin": "node scripts/ensure-bin.mjs --force"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

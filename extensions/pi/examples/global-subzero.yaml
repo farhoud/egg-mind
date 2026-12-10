@@ -1,0 +1,14 @@
+# ~/.agents/subzero.yaml (trusted global file)
+# Registers `egg-mind` as a named extension that project files can opt into per agent.
+
+models:
+  tiers:
+    small:  { host: pi, model: local/qwen-small, thinking: off }
+    medium: { host: pi, model: local/qwen-medium, thinking: medium }
+  parallel:
+    local/qwen-medium: 2
+
+hosts:
+  pi:
+    named_extensions:
+      egg-mind: /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs

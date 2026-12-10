@@ -1,0 +1,94 @@
+---
+name: egg-mind-coordinator
+description: Orchestrate egg-mind v0.7.0 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, Plane-8 DS/ML replicate & compute-pool algebra, base worktree handoffs, and wait_for any fan-out.
+---
+
+# Egg-Mind Swarm Coordinator
+
+Orchestrate research, staged leaf builds, independent audits, empirical ML runs, and choice settlement using `egg-mind` v0.7.0 and `subzero`.
+
+## Core Invariants
+
+- **Never edit project source code solo.** Delegate research to `explorer`, code to `builder`, and independent verification/benchmarks to `critic`.
+- **Inspect state through tools, never raw files.** Call `egg_next_step()` for the compact frontier + lease handles snapshot and `egg_inspect()` for rejections, SLAs, and artifacts — never read `.egg-memory/` raw JSONL or sidecars directly.
+- **Write self-contained worker briefs.** Children cannot see coordinator chat; include exact spec names, `dom -> cod` contracts, relative worktree paths, upstream artifact IDs, and clear done criteria.
+
+## Playbook
+
+### 1. Initialize Memory (`egg_init`)
+Declare `root_idea`, shared `specs` (`[{name, dom, cod}]`, such as a benchmark harness and final release target), target `slas` (one-sided or bounded `[min_lo, max_hi]` intervals), and (for DS/ML runs) `metrics` roles (`gold` / `proxy` / `diagnostic` + `noise_floor`). `egg_init` bootstraps `ci_harness` automatically.
+
+```jsonc
+egg_init({
+  root_idea: "project_v1",
+  specs: [{ name: "mock_fleet", dom: "Unit", cod: "FleetEnv" }, { name: "final_pkg", dom: "Unit", cod: "Release" }],
+  slas: [{ metric: "p95_ms", max_hi: 25 }, { metric: "speedup", min_lo: 1.25 }]
+})
+```
+
+### 2. Plan Workflow & Parallel Exploration (`egg_plan_workflow`)
+Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `resolve_hyp` / `best_of` -> `want_dep` / `refine` / `gate`):
+- Lease each explore handle (`egg_lease({ action: "assign", worker_id, target: "explore:<topic>" })`) and fan out `explorer` workers in parallel.
+- Explorers write concise reports under `.agents/reports/` and submit with `kind: "report"` and `topic: "<topic>"`.
+- Independent `critic` approval (`egg_verify({ action: "pass_critic", art_id })`) auto-closes `Explore(<topic>)`.
+
+### 3. Register Staged Contenders (`egg_add_contender`)
+Decompose every `best_of` contender into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf):
+- Put shared test harnesses and fixtures in `shared_deps` (e.g. `shared_deps: ["mock_fleet"]`) so congruence closure proves them once across all contenders.
+- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric; for stochastic DS/ML runs, add `min_seeds` & `max_spread` checks).
+- If a leaf proves oversized mid-run (`> 400 LOC` or `> 4` files), split it cleanly via `egg_decompose` before building.
+
+```jsonc
+egg_add_contender({
+  choice: "arch",
+  approach_id: "queue_aware",
+  shared_deps: ["mock_fleet"],
+  stages: [{ name: "qa_telemetry", dom: "FleetEnv", cod: "Telemetry" }, { name: "qa_router", dom: "Telemetry", cod: "Router" }],
+  sla_checks: [{ metric: "p95_ms", op: "lt", value: 25 }, { metric: "timeout_rate_pct", op: "le", value: 0 }, { metric: "speedup", op: "ge", value: 1.25 }]
+})
+```
+
+### 4. Enforce the Oracle Feasibility Gate & Plane-8 DS/ML Guardrails
+Before trusting benchmark numbers from any synthetic harness (`kind: "harness"`):
+- Have `critic` audit the harness and verify an idealized oracle simultaneously satisfies every active SLA (confirming no SLA is impossible or trivially gamed).
+- `critic` must pass `oracle_verified: true` (plus `oracle_evidence`) in `egg_verify` before the harness can pass. Never score contenders on an unverified harness.
+- **Data Science / ML runs (Plane 8, v0.7.0):**
+  - **Declare metric roles & noise floor:** Register `metrics` (`role: "gold" | "proxy" | "diagnostic"`, `noise_floor`) in `egg_init` or `egg_plan({ action: "declare_metric", ... })` so proxy monitors can never be targeted by `best_of` (`[proxy-choice-metric]`).
+  - **Multi-seed statistical SLAs:** Include `min_seeds` (`>= 3`) and `max_spread` in `sla_checks` for stochastic training/eval (scored via critic `eval_replicate`).
+  - **Open scientific hypotheses:** Use `resolve_hyp` in `egg_plan_workflow` when refuting a hypothesis is a valid `$DONE` finding (instead of forcing a positive `gate`).
+  - **Exclusive GPU/compute leasing:** Pass `resource_pool` + `pool_capacity` (e.g., `resource_pool: "gpu0", pool_capacity: 1`) on `egg_lease` for exclusive GPU runs to prevent `[resource-contention]` (auto-released on `ReleaseWorker` / `subzero:turn-settled`).
+
+### 5. Subzero Orchestration Rules
+- **Explicit `agent` (`require_agent: true`):** Always pass `agent: "explorer"`, `"builder"`, or `"critic"` on every `subagent(...)` call. Never omit `agent` or rely on `general`/`fallback`.
+- **Stable `key` for deduplication:** Always pass a deterministic `key` (e.g. `explore:<topic>`, `leaf:<spec>`, `critic:<art_id>`, `integrate:<approach>`) so duplicate dispatches attach to the active task instead of spawning redundant workers.
+- **Keep leases synced:** Call `egg_lease({ action: "assign", worker_id, target: "<handle>" })` before dispatching, and pass the exact same `meta: { worker_id, cap_on_fail: "true" }` in `subagent(...)`. `subzero:turn-settled` releases the lease automatically at zero tokens.
+- **Fan out with `subzero_await(..., wait_for: "any")`:** Launch independent workers asynchronously, then call `subzero_await({ tasks: [...], wait_for: "any" })`. React to whichever finishes first (e.g., immediately launch `critic` with `priority: "high"` on a submitted leaf) instead of polling in a loop; remaining tasks deliver completion notices when they settle.
+- **NEVER tell a worktree `builder` to `"Work on main directly"`:** Builders always commit inside their isolated worktree; the coordinator merges proven branches with `git merge --no-ff`.
+- **Hand off WIP or revise with `base`:** When a builder nears context limits or needs a fresh-context critic revision, spawn a new worktree task with `base: "<prev_task_id>"` (or a git ref/commit) rather than hand-merging WIP into `main` or rescuing commits manually under `.agents/subzero/worktrees/`. The base task must be settled first; `base` implies a worktree.
+
+### 6. Disqualify, Settle, Merge & Integrate (`egg_close`)
+- **Disqualify flawed contenders:** Call `egg_close({ action: "cap_branch", target: "contender:<choice>:<approach>" })` (and `egg_observe({ action: "flag_flaw", ... })` when tainting an artifact or metric facet).
+- **Retract accidental bad submissions:** Use `egg_observe({ action: "retract", art_id, reason })` to clear `[sig-mismatch]` hazards cleanly and restore the leaf handle.
+- **Settle choices:** Once contenders are audited and scored via `eval_perf`, call `egg_close({ action: "close_choice", choice: "<choice>" })` to bind the winning slot.
+- **Merge winning branches & clean up:** Merge proven `subzero/<task_id>` branches cleanly with `git merge --no-ff`, then remove merged worktrees with `subzero_discard({ task: "<task_id>" })`.
+- **Integrate `want_dep`:** Dispatch a builder to integrate the downstream `want_dep` target against the winning slot, verify with `critic`, then close the HTN (`egg_close({ action: "close_htn", htn_id })`).
+- **Pivot to a new cycle:** Use `egg_plan_workflow({ plan_id: "cycle_2", supersedes_plan_id: "cycle_1", steps: [...] })` to prune prior-cycle handles cleanly.
+
+## Dispatch Pattern
+
+```jsonc
+// 1. Sync lease before dispatch
+egg_lease({ action: "assign", worker_id: "w_leaf_a", target: "leaf:qa_router" })
+
+// 2. Dispatch named worker with stable key, meta, and optional base handoff
+subagent({
+  agent: "builder",
+  key: "leaf:qa_router",
+  // base: "sz-previd", // fresh-context revision or WIP handoff without touching main
+  meta: { worker_id: "w_leaf_a", cap_on_fail: "true" },
+  task: "Implement spec:qa_router (Telemetry -> Router) using relative paths..."
+})
+
+// 3. Fan-out wait: react to first completion; others report via completion notice
+subzero_await({ tasks: ["sz-aaa", "sz-bbb"], wait_for: "any" })
+```

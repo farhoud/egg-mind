@@ -1,0 +1,1351 @@
+;; ============================================================================
+;; # Unified v6 Egglog Olog Kernel (kernel/egg_mind.egg — Rust / egglog 3.0.0)
+;;
+;; Single coherent algebraic kernel unifying all 7 planes + v6 cycle algebra:
+;;
+;;   Plane 1 — Trust & Provenance:
+;;     Immutable Artifacts -> Facet-Scoped Taint -> Earned Status (0/1/2):
+;;       0 = Draft/Quarantined (or tainted)
+;;       1 = Tested  (valid + deterministic `mech` pass on valid harness)
+;;       2 = Proven  (Tested + independent `critic` != author)
+;;
+;;   Plane 2 — Cognitive Refinement E-Graph:
+;;     Functorial `:no-merge` `dom`/`cod` typing + Unified `Term` e-classes
+;;     (`Val=Id < Proven < StaleProven < TestedVal < Tested < Impl < Spec`) +
+;;     Sound `peval` + Extensional `Metric(m, Term)` interval falsification +
+;;     Intensional `perf-lo`/`perf-hi(art, m)` per-artifact SLA metrics.
+;;
+;;   Plane 3 — Dynamic Coordination & Open Exploration:
+;;     Immutable HTN root + `Explore` + `RefineTerm(Term)` + `RequireTerm(Term, Pred)`
+;;     + Graded `Gate(ScopedHyp, k)` + `Fallback` + complete `Then` laws
+;;     + Deterministic `OpenBestOf` + Canonical E-Class Leasing & Orphans.
+;;
+;;   Plane 4 — Static Pre-Spawn Protocol & Workflow Verification:
+;;     Auto-detects `WantDepTerm` slot mismatches against `OpenBestOf` at t=0,
+;;     plus explicit choreography checks: `role-violation`, `missing-pass`,
+;;     `unprojectable-branch`, and head-of-line wait-cycle `deadlock`.
+;;
+;;   Plane 5 — Pre-Merge Patch Commutation & Sheaf Multi-Worktree Gluing:
+;;     Oriented hunk commutation + `ParMerge(p, p)` idempotence + localized
+;;     `patch-conflict` & Sheaf `gluing-obstruction` across worktrees,
+;;     automatically tainting integrating artifacts that merge obstructed pairs.
+;;
+;;   Plane 6 — Provenance Semiring K, Liquid Compositional SLAs & Hazard Mask:
+;;     - Plane 6a: Conservative idempotent `([0,1], max, min, 0, 1)` K-semiring
+;;     - Plane 6b: Compositional `lat`/`mem`/`tput` propagation across `Compose`/`And`
+;;       with pre-test `sla-infeasible` rejection
+;;     - Plane 6c: Blocked-Choice Diagnostic (`choice-blocked`) & Galois-Sound
+;;       `session-hazards` bitmask verified against compact output.
+;;
+;;   Plane 7 — Algebraic Divide-and-Conquer & Cycle Reachability:
+;;     - Plane 7: Type-safe mid-run `spec-decomposed` union (`Compose`/`And`/`App`),
+;;       recursive `active-term` propagation, atomic `frontier-refine-leaf`
+;;       (pending-verify-aware), composite `frontier-integrate`, sub-term
+;;       `frontier-verify`/`revise`, leaf-lease worker liveness, and
+;;       `undecomposed-contender` advisory.
+;;     - Plane 7b: Plan Reachability & Inactive Goal/Term Detection (`plan_reach`,
+;;       `inactive`) powering loud `inactive-goal-lease` / `inactive-spec-submit`
+;;       protocol errors.
+;; ============================================================================
+
+;; --- 1. Sorts / Algebraic Datatypes -----------------------------------------
+
+(datatype Ty
+  (TUnit)
+  (TSchema String))
+
+(datatype Prop
+  (Atom String :cost 1000)
+  (PAnd Prop Prop :cost 100)
+  (PSeq Prop Prop :cost 100)
+  (PTrue Ty :cost 10))
+
+(datatype Term
+  (Spec Prop :cost 10)          ;; Abstract contract / subgoal      (status=0)
+  (And Term Term :cost 2)       ;; Parallel / conjunctive contract  (status=min)
+  (Compose Term Term :cost 2)   ;; Typed sequential composition     (status=min)
+  (App Term Term :cost 2)       ;; Typed tool application           (status=min)
+  (Impl String :cost 100)       ;; Quarantined unverified draft     (status=0)
+  (Tested String :cost 20)      ;; Mech-tested artifact             (status=1)
+  (TestedVal String :cost 10)   ;; Memoized value from Tested       (status=1)
+  (StaleProven String :cost 8)  ;; Superseded non-breaking Proven   (status=2)
+  (Proven String :cost 3)       ;; Fresh Mech + Critic proven       (status=2)
+  (Val String :cost 1)          ;; Concrete proven memoized value   (status=2)
+  (Id Ty :cost 1))              ;; Typed identity no-op             (status=2)
+
+;; Extensional observables on Term e-classes (functional invariants)
+(datatype Obs
+  (Metric String Term)
+  (OConst f64)
+  (OAdd Obs Obs)
+  (OScale f64 Obs))
+
+;; Coordination & Epistemic sorts
+(datatype Artifact
+  (ArtId String))
+
+(datatype Hyp
+  (ScopedHyp String String))    ;; (ScopedHyp claim scope)
+
+(datatype Choice
+  (ChoiceId String))
+
+(datatype Dir
+  (Max)
+  (Min))
+
+(datatype Pred
+  (Ge String f64)
+  (Lt String f64)
+  (Le String f64)
+  (MinSeeds String i64)
+  (MaxSpread String f64)
+  (PAndPred Pred Pred))
+
+(datatype Goal
+  (Done)
+  (Dead)
+  (Explore String)                         ;; Pre-DAG EDA / framing
+  (HtnTask String)                         ;; Open-ended dynamically refinable HTN node
+  (RefineTerm Term)                        ;; Bridge to Plane 2: Done when Term is well-typed, Proven, clean
+  (RequireTerm Term String Pred)           ;; Proven Term + concrete artifact (or winner) meets Pred
+  (WantDepTerm Term String)                ;; Proven Term whose implementing artifact uses Slot winner
+  (Gate Hyp i64)                           ;; Graded epistemic gate (tier >= k)
+  (ResolveHyp Hyp i64)                     ;; Valid negative / null-result hypothesis resolution (tier >= k)
+  (GAnd Goal Goal)                         ;; Parallel conjunction
+  (GOr Goal Goal)                          ;; Eager satisficing disjunction
+  (Fallback Goal Goal)                     ;; Lazy disjunction (right activates only if left -> $DEAD)
+  (OpenBestOf Dir String String Choice)    ;; N-ary optimizing choice binding winner -> Slot name
+  (Then Goal Goal))                        ;; Sequential (complete left + right Done/Dead laws)
+
+(let $DONE (Done))
+(let $DEAD (Dead))
+
+;; --- 2. Base Input Relations (Planes 1–3) -----------------------------------
+
+;; Typing signatures
+(function prop-dom (Prop) Ty :no-merge)
+(function prop-cod (Prop) Ty :no-merge)
+(function dom (Term) Ty :no-merge)
+(function cod (Term) Ty :no-merge)
+
+(relation atom-sig (String Ty Ty))
+(relation fn-sig (String Ty Ty))
+(relation val-type (String Ty))
+(relation well-typed (Term))
+(relation type-error (Term Ty Ty))
+(relation sig-mismatch (Term Term))
+
+;; Artifacts, provenance, flaws, superseding, verification
+(relation artifact-meta (Artifact String String))        ;; (art, author, content_sha)
+(relation artifact-rank (Artifact i64))                  ;; deterministic lex rank for tie-breaking
+(relation implements (Term Artifact))                    ;; artifact claims to refine Term
+(relation uses (Artifact Artifact String))               ;; full provenance (child, parent, facet)
+(relation dep-uses (Artifact Artifact String))           ;; non-revision deps for taint/stale
+(relation flawed (Artifact String String))               ;; (art, facet, reason)
+(relation superseded-by (Artifact Artifact i64))         ;; (old, new, breaking: 0|1)
+(relation check-pass (Artifact String String Artifact))  ;; (art, "mech"|"critic", actor, harness)
+(relation review-rejected (Artifact Term String))        ;; (art, target_term, feedback)
+(relation explore-done (String Artifact))
+
+;; Extensional & Intensional observations
+(relation eval-obs (String String String))               ;; (art_id, input_val, output_val)
+(relation app-obs (Term String String))
+(function lo (Obs) f64 :merge (max old new))
+(function hi (Obs) f64 :merge (min old new))
+(function perf-lo (String String) f64 :merge (max old new))  ;; (art_id, metric) -> lo
+(function perf-hi (String String) f64 :merge (min old new))  ;; (art_id, metric) -> hi
+(relation eval-perf (Artifact String f64 f64 String Artifact)) ;; independent harness-backed perf obs
+;; Plane 8: Multi-seed replicate envelopes & metric roles/noise floors
+(relation rep-envelope (String String f64 f64 i64 i64)) ;; (art_name, metric, lo, hi, rep_count, run_count)
+(relation metric-role (String String))                  ;; (metric, "gold"|"proxy"|"diagnostic")
+(relation metric-noise-floor (String f64))              ;; (metric, noise_floor)
+
+;; Causal commutation assumptions & localized blame
+(relation assume-commute (Term Term))
+(relation dep-commute (Term Term Term))
+(relation obs-dep-commute (Obs Term Term))
+(relation dep-impl (Term String))
+
+(function epistemic-bad (Term) i64 :merge (max old new))
+(relation contradicted (Term))
+(relation contradicted-obs (Obs))
+(relation perf-contradicted (String String))
+(relation suspect-impl (String))
+(relation suspect-commute (Term Term))
+
+;; Graded epistemic hypotheses & non-destructive adjudication
+(relation raw-evidence (String Hyp i64 i64 Artifact String)) ;; (id, hyp, pol:1|2, tier:1..3, art, facet)
+(relation adjudicated (Hyp i64 Artifact))
+(function sup-tier (Hyp) i64 :merge (max old new))
+(function ref-tier (Hyp) i64 :merge (max old new))
+(relation valid-adjudicated (Hyp i64))
+
+;; Coordination & HTN dynamic growth
+(relation root-goal (Goal))
+(relation refines (String String Goal Artifact))             ;; (htn_id, plan_id, subgoal, support_art)
+(relation candidate (Choice String Goal String Artifact))    ;; (choice, aid, subgoal, target_art_tag, support_art)
+(relation htn-closed (String))
+(relation choice-closed (Choice))
+(relation branch-capped (Goal))
+(relation worker-goal (String Goal))
+(relation want-sla (String f64 f64))
+
+;; --- 3. Plane 1: Facet-Scoped Taint & Revision-Safe Staleness (`taint`) -----
+(relation tainted-facet (Artifact String))
+(relation tainted-all (Artifact))
+(relation stale (Artifact))
+
+(ruleset taint)
+
+(rule ((flawed a "*" _r))
+      ((tainted-all a) (tainted-facet a "*"))
+      :ruleset taint)
+(rule ((flawed a f _r))
+      ((tainted-facet a f))
+      :ruleset taint)
+(rule ((superseded-by old _new 1))
+      ((tainted-all old) (tainted-facet old "*"))
+      :ruleset taint)
+(rule ((superseded-by old _new 0))
+      ((stale old))
+      :ruleset taint)
+(rule ((dep-uses child parent _f) (stale parent))
+      ((stale child))
+      :ruleset taint)
+(rule ((dep-uses child parent f) (tainted-facet parent f))
+      ((tainted-all child) (tainted-facet child "*"))
+      :ruleset taint)
+(rule ((dep-uses child parent _f) (tainted-all parent))
+      ((tainted-all child) (tainted-facet child "*"))
+      :ruleset taint)
+
+;; --- 4. Stratified Negation Inputs (asserted by Rust driver) ----------------
+(relation valid-artifact (Artifact))
+(relation valid-facet (Artifact String))
+(relation not-stale (Artifact))
+(relation artifact-unverified (Artifact))
+(relation artifact-not-rejected (Artifact))
+(relation goal-unleased (Goal))
+(relation htn-open (String))
+
+;; --- 5. Plane 1: Earned Two-Tier Trust & Independent Eval Metrics (`trust`) -
+;; Connects anti-self-verification trust gate directly to `artifact-status`:
+;;   0 = Draft / tainted
+;;   1 = Tested (`mech` pass on valid harness)
+;;   2 = Proven (`mech` on valid harness + independent `critic` != author)
+(function artifact-status (String) i64 :merge (max old new))
+(relation artifact-verified (Artifact))
+(relation explore-verified (Artifact))
+(relation valid-refines (String String Goal))
+(relation valid-candidate (Choice String Goal String))
+(relation meets-pred (String Pred))
+
+(ruleset trust)
+
+;; Initialize every registered artifact to 0 (Draft)
+(rule ((artifact-meta (ArtId name) _auth _sha))
+      ((set (artifact-status name) 0))
+      :ruleset trust)
+
+;; Tier 1 (Tested): valid artifact + deterministic mech check on valid harness
+(rule ((artifact-meta a _auth _sha)
+       (= a (ArtId name))
+       (valid-artifact a)
+       (check-pass a "mech" _actor harness)
+       (valid-artifact harness))
+      ((set (artifact-status name) 1))
+      :ruleset trust)
+
+;; Tier 2 (Proven): Tier 1 + independent critic (reviewer != author)
+(rule ((artifact-meta a author _sha)
+       (= a (ArtId name))
+       (valid-artifact a)
+       (check-pass a "mech" _actor harness)
+       (valid-artifact harness)
+       (check-pass a "critic" reviewer _h2)
+       (!= author reviewer))
+      ((set (artifact-status name) 2)
+       (artifact-verified a))
+      :ruleset trust)
+
+;; Exploration report verification: valid artifact + independent critic (reviewer != author)
+;; (Design/EDA reports do not require a unit-test `mech` pass to close an Explore node.)
+(rule ((artifact-meta a author _sha)
+       (valid-artifact a)
+       (check-pass a "critic" reviewer _h2)
+       (!= author reviewer))
+      ((explore-verified a))
+      :ruleset trust)
+
+;; Independent harness-backed intensional performance metrics (actor != author)
+(rule ((eval-perf a m l h actor harness)
+       (= a (ArtId name))
+       (artifact-meta a author _sha)
+       (!= actor author)
+       (valid-artifact a)
+       (valid-facet a m)
+       (valid-artifact harness))
+      ((set (perf-lo name m) l)
+       (set (perf-hi name m) h))
+      :ruleset trust)
+
+;; Plane 8: Multi-seed replicate envelopes project conservative [lo, hi] bounds into perf-lo/perf-hi
+(rule ((rep-envelope name m l h _n _r))
+      ((set (perf-lo name m) l)
+       (set (perf-hi name m) h))
+      :ruleset trust)
+
+;; Multi-objective SLA Pred satisfaction over intensional perf intervals (consistent lo <= hi)
+(rule ((= p (Ge m thresh))
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (<= l h) (>= l thresh))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (Lt m thresh))
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (<= l h) (< h thresh))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (Le m thresh))
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (<= l h) (<= h thresh))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (MinSeeds m min_n))
+       (rep-envelope name m _l _h n _r)
+       (>= n min_n))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (MaxSpread m max_d))
+       (rep-envelope name m l h _n _r)
+       (<= (- h l) max_d))
+      ((meets-pred name p))
+      :ruleset trust)
+
+(rule ((= p (PAndPred p1 p2))
+       (meets-pred name p1) (meets-pred name p2))
+      ((meets-pred name p))
+      :ruleset trust)
+
+;; Provenance-checked dynamic HTN edges
+(rule ((refines hid pid sub art) (valid-artifact art))
+      ((valid-refines hid pid sub))
+      :ruleset trust)
+(rule ((candidate c aid sub tag art) (valid-artifact art))
+      ((valid-candidate c aid sub tag))
+      :ruleset trust)
+
+;; Graded epistemic bilattice (Tier >= 2 requires artifact-verified + valid-facet)
+(rule ((= _g (Gate h _k)))
+      ((set (sup-tier h) 0) (set (ref-tier h) 0))
+      :ruleset trust)
+(rule ((= _g (ResolveHyp h _k)))
+      ((set (sup-tier h) 0) (set (ref-tier h) 0))
+      :ruleset trust)
+(rule ((raw-evidence _id h 1 1 art f) (valid-facet art f))
+      ((set (sup-tier h) 1))
+      :ruleset trust)
+(rule ((raw-evidence _id h 2 1 art f) (valid-facet art f))
+      ((set (ref-tier h) 1))
+      :ruleset trust)
+(rule ((raw-evidence _id h 1 tier art f) (>= tier 2) (valid-facet art f) (artifact-verified art))
+      ((set (sup-tier h) tier))
+      :ruleset trust)
+(rule ((raw-evidence _id h 2 tier art f) (>= tier 2) (valid-facet art f) (artifact-verified art))
+      ((set (ref-tier h) tier))
+      :ruleset trust)
+(rule ((adjudicated h outcome meta) (valid-artifact meta) (artifact-verified meta))
+      ((valid-adjudicated h outcome))
+      :ruleset trust)
+
+;; --- 6. Plane 2: Functorial `:no-merge` Typing (`typing`) -------------------
+(ruleset typing)
+
+;; Ensure every artifact claiming `implements` has its `(Impl name)` node instantiated for typing
+(rule ((implements _spec (ArtId name))) ((Impl name)) :ruleset typing)
+
+(rule ((= p (Atom s)) (atom-sig s d c))
+      ((set (prop-dom p) d) (set (prop-cod p) c))
+      :ruleset typing)
+(rule ((= p (PTrue ty)))
+      ((set (prop-dom p) ty) (set (prop-cod p) ty))
+      :ruleset typing)
+(rule ((= p (PAnd a b))
+       (= d (prop-dom a)) (= d (prop-dom b))
+       (= c (prop-cod a)) (= c (prop-cod b)))
+      ((set (prop-dom p) d) (set (prop-cod p) c))
+      :ruleset typing)
+(rule ((= p (PSeq a b))
+       (= (prop-cod a) (prop-dom b))
+       (= d (prop-dom a)) (= c (prop-cod b)))
+      ((set (prop-dom p) d) (set (prop-cod p) c))
+      :ruleset typing)
+
+(rule ((= t (Spec p)) (= d (prop-dom p)) (= c (prop-cod p)))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Id ty)))
+      ((set (dom t) ty) (set (cod t) ty) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Impl n)) (fn-sig n d c))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Tested n)) (fn-sig n d c))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Proven n)) (fn-sig n d c))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (StaleProven n)) (fn-sig n d c))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Val v)) (val-type v ty))
+      ((set (dom t) (TUnit)) (set (cod t) ty) (well-typed t))
+      :ruleset typing)
+(rule ((= t (TestedVal v)) (val-type v ty))
+      ((set (dom t) (TUnit)) (set (cod t) ty) (well-typed t))
+      :ruleset typing)
+
+(rule ((= t (Compose a b)) (= (cod a) (dom b)) (= d (dom a)) (= c (cod b)))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (Compose a b)) (= ca (cod a)) (= db (dom b)) (!= ca db))
+      ((type-error t ca db))
+      :ruleset typing)
+(rule ((= t (And a b)) (= d (dom a)) (= d (dom b)) (= c (cod a)) (= c (cod b)))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (And a b)) (= da (dom a)) (= db (dom b)) (!= da db))
+      ((type-error t da db))
+      :ruleset typing)
+(rule ((= t (And a b)) (= ca (cod a)) (= cb (cod b)) (!= ca cb))
+      ((type-error t ca cb))
+      :ruleset typing)
+(rule ((= t (App f x)) (= (cod x) (dom f)) (= d (dom x)) (= c (cod f)))
+      ((set (dom t) d) (set (cod t) c) (well-typed t))
+      :ruleset typing)
+(rule ((= t (App f x)) (= cx (cod x)) (= df (dom f)) (!= cx df))
+      ((type-error t cx df))
+      :ruleset typing)
+
+;; --- 7. Plane 2: Refinement E-Graph Algebra (`algebra`, `verify`, `epistemic`, `peval`, `lattice`) ---
+(ruleset algebra)
+
+(rule ((= w (Spec (PAnd p q))) (well-typed w))
+      ((union w (And (Spec p) (Spec q)))) :ruleset algebra)
+(rule ((= w (Spec (PSeq p q))) (well-typed w))
+      ((union w (Compose (Spec p) (Spec q)))) :ruleset algebra)
+(rule ((= w (Spec (PTrue ty))))
+      ((union w (Id ty))) :ruleset algebra)
+(rule ((= w (And (Spec p) (Spec q))) (well-typed w) (!= w (Spec p)) (!= w (Spec q)))
+      ((union w (Spec (PAnd p q)))) :ruleset algebra)
+(rule ((= w (Compose (Spec p) (Spec q))) (well-typed w) (!= w (Spec p)) (!= w (Spec q)))
+      ((union w (Spec (PSeq p q)))) :ruleset algebra)
+(rule ((= w (And a b)) (well-typed w))
+      ((union w (And b a))) :ruleset algebra)
+(rule ((= w (And a a)) (well-typed w))
+      ((union w a)) :ruleset algebra)
+(rule ((= w (Compose (Compose a b) c)) (well-typed w) (= (cod a) (dom b)) (= (cod b) (dom c)))
+      ((union w (Compose a (Compose b c)))) :ruleset algebra)
+(rule ((= w (Compose a (Compose b c))) (well-typed w) (= (cod a) (dom b)) (= (cod b) (dom c)))
+      ((union w (Compose (Compose a b) c))) :ruleset algebra)
+(rule ((= w (Compose (Id ty) x)) (well-typed w) (= (dom x) ty))
+      ((union w x)) :ruleset algebra)
+(rule ((= w (Compose x (Id ty))) (well-typed w) (= (cod x) ty))
+      ((union w x)) :ruleset algebra)
+
+(rule ((= p1 (Compose a b)) (well-typed p1) (assume-commute a b)
+       (= (dom a) (dom b)) (= (cod a) (cod b)) (!= a b))
+      ((let p2 (Compose b a)) (union p1 p2) (dep-commute p1 a b))
+      :ruleset algebra)
+(rule ((= p1 (Compose b a)) (well-typed p1) (assume-commute a b)
+       (= (dom a) (dom b)) (= (cod a) (cod b)) (!= a b))
+      ((let p2 (Compose a b)) (union p1 p2) (dep-commute p1 a b))
+      :ruleset algebra)
+
+(rule ((= o (OAdd x y))) ((union o (OAdd y x))) :ruleset algebra)
+(rule ((= o (OAdd x (OConst 0.0)))) ((union o x)) :ruleset algebra)
+(rule ((= o (OScale 1.0 x))) ((union o x)) :ruleset algebra)
+
+(ruleset verify)
+
+;; Refinement gate powered by EARNED two-tier trust (artifact-status derived in `trust`!)
+(rule ((implements spec (ArtId name))
+       (>= (artifact-status name) 1)
+       (= (dom spec) (dom (Impl name)))
+       (= (cod spec) (cod (Impl name))))
+      ((union spec (Tested name))
+       (dep-impl spec name))
+      :ruleset verify)
+
+(rule ((implements spec (ArtId name))
+       (>= (artifact-status name) 2)
+       (not-stale (ArtId name))
+       (= (dom spec) (dom (Impl name)))
+       (= (cod spec) (cod (Impl name))))
+      ((union spec (Proven name))
+       (dep-impl spec name))
+      :ruleset verify)
+
+(rule ((implements spec (ArtId name))
+       (>= (artifact-status name) 2)
+       (stale (ArtId name))
+       (= (dom spec) (dom (Impl name)))
+       (= (cod spec) (cod (Impl name))))
+      ((union spec (StaleProven name))
+       (dep-impl spec name))
+      :ruleset verify)
+
+(rule ((implements spec (ArtId name)) (= ds (dom spec)) (= di (dom (Impl name))) (!= ds di))
+      ((sig-mismatch spec (Impl name))) :ruleset verify)
+(rule ((implements spec (ArtId name)) (= cs (cod spec)) (= ci (cod (Impl name))) (!= cs ci))
+      ((sig-mismatch spec (Impl name))) :ruleset verify)
+
+(ruleset epistemic)
+
+(rule ((= app (App (Proven fn) (Val x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+(rule ((= app (App (StaleProven fn) (Val x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+(rule ((= app (App (Tested fn) (Val x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+(rule ((= app (App (Tested fn) (TestedVal x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+(rule ((= app (App (Proven fn) (TestedVal x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+(rule ((= app (App (StaleProven fn) (TestedVal x))) (well-typed app) (eval-obs fn x y))
+      ((app-obs app fn y) (set (epistemic-bad app) 0)) :ruleset epistemic)
+
+(rule ((app-obs app fn1 y1) (app-obs app fn2 y2) (!= y1 y2))
+      ((set (epistemic-bad app) 1) (contradicted app) (suspect-impl fn1) (suspect-impl fn2))
+      :ruleset epistemic)
+
+(rule ((= o (OConst c))) ((set (lo o) c) (set (hi o) c)) :ruleset epistemic)
+(rule ((= o (OAdd x y)) (= lx (lo x)) (= hx (hi x)) (<= lx hx) (= ly (lo y)) (= hy (hi y)) (<= ly hy))
+      ((set (lo o) (+ lx ly)) (set (hi o) (+ hx hy))) :ruleset epistemic)
+(rule ((= o (OAdd x y)) (= lo_o (lo o)) (= hi_o (hi o)) (<= lo_o hi_o) (= ly (lo y)) (= hy (hi y)) (<= ly hy))
+      ((set (lo x) (- lo_o hy)) (set (hi x) (- hi_o ly))) :ruleset epistemic)
+(rule ((= o (OScale k x)) (>= k 0.0) (= lx (lo x)) (= hx (hi x)) (<= lx hx))
+      ((set (lo o) (* k lx)) (set (hi o) (* k hx))) :ruleset epistemic)
+
+(rule ((dep-commute x a b) (= p (Compose x y))) ((dep-commute p a b)) :ruleset epistemic)
+(rule ((dep-commute y a b) (= p (Compose x y))) ((dep-commute p a b)) :ruleset epistemic)
+(rule ((dep-commute t a b) (= o (Metric m t))) ((obs-dep-commute o a b)) :ruleset epistemic)
+(rule ((obs-dep-commute x a b) (= o (OAdd x y))) ((obs-dep-commute o a b)) :ruleset epistemic)
+
+(rule ((= o (Metric m t))) ((set (epistemic-bad t) 0)) :ruleset epistemic)
+(rule ((= l (lo o)) (= h (hi o)) (> l h)) ((contradicted-obs o)) :ruleset epistemic)
+(rule ((contradicted-obs (Metric m t))) ((contradicted t) (set (epistemic-bad t) 1)) :ruleset epistemic)
+(rule ((contradicted-obs o) (obs-dep-commute o a b)) ((suspect-commute a b)) :ruleset epistemic)
+(rule ((contradicted t) (dep-commute t a b)) ((suspect-commute a b)) :ruleset epistemic)
+(rule ((contradicted t) (dep-impl t name)) ((suspect-impl name)) :ruleset epistemic)
+
+;; Same-artifact flaky intensional perf contradiction
+(rule ((= l (perf-lo name m)) (= h (perf-hi name m)) (> l h))
+      ((perf-contradicted name m) (suspect-impl name))
+      :ruleset epistemic)
+
+(ruleset peval)
+
+(rule ((= app (App (Proven fn) (Val x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (Val y))) :ruleset peval)
+(rule ((= app (App (StaleProven fn) (Val x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (Val y))) :ruleset peval)
+(rule ((= app (App (Tested fn) (Val x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (TestedVal y))) :ruleset peval)
+(rule ((= app (App (Tested fn) (TestedVal x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (TestedVal y))) :ruleset peval)
+(rule ((= app (App (Proven fn) (TestedVal x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (TestedVal y))) :ruleset peval)
+(rule ((= app (App (StaleProven fn) (TestedVal x))) (well-typed app) (eval-obs fn x y) (= (epistemic-bad app) 0))
+      ((union app (TestedVal y))) :ruleset peval)
+
+(function status (Term) i64 :merge (max old new))
+(ruleset lattice)
+
+(rule ((= t (Spec p)))        ((set (status t) 0) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (Impl n)))        ((set (status t) 0) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (Tested n)))      ((set (status t) 1) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (TestedVal v)))   ((set (status t) 1) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (StaleProven n))) ((set (status t) 2) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (Proven n)))      ((set (status t) 2) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (Val v)))       ((set (status t) 2) (set (epistemic-bad t) 0)) :ruleset lattice)
+(rule ((= t (Id ty)))       ((set (status t) 2) (set (epistemic-bad t) 0)) :ruleset lattice)
+
+(rule ((= t (And a b)) (well-typed t)
+       (= sa (status a)) (= sb (status b))
+       (= ba (epistemic-bad a)) (= bb (epistemic-bad b)))
+      ((set (status t) (min sa sb)) (set (epistemic-bad t) (max ba bb)))
+      :ruleset lattice)
+(rule ((= t (Compose a b)) (well-typed t)
+       (= sa (status a)) (= sb (status b))
+       (= ba (epistemic-bad a)) (= bb (epistemic-bad b)))
+      ((set (status t) (min sa sb)) (set (epistemic-bad t) (max ba bb)))
+      :ruleset lattice)
+(rule ((= t (App f x)) (well-typed t)
+       (= sf (status f)) (= sx (status x))
+       (= bf (epistemic-bad f)) (= bx (epistemic-bad x)))
+      ((set (status t) (min sf sx)) (set (epistemic-bad t) (max bf bx)))
+      :ruleset lattice)
+(rule ((type-error t _ca _db))
+      ((set (status t) 0)) :ruleset lattice)
+
+;; --- 8. Plane 3: Outer Coordination Plane (`reduce`, `rollup`, `close`) -----
+(relation tag-yield (String Artifact))
+(relation selected-winner (String Artifact))
+(function best-choice-score (Choice) f64 :merge (max old new))
+(function best-winner-rank (Choice f64) i64 :merge (min old new))
+(relation candidate-score (Choice Artifact f64))
+
+(relation rollup-pass (i64))
+(relation final-pass (i64))
+(function htn-state (i64 String) i64 :merge (| old new))
+(function choice-state (i64 Choice) i64 :merge (| old new))
+
+;; Dedicated branch-capping phase run BEFORE `reduce` so `CapBranch` can NEVER
+;; fire in the same e-graph iteration as `$DONE`-producing rules and collapse `$DONE == $DEAD`.
+(ruleset cap_branches)
+(rule ((branch-capped g) (!= g $DONE)) ((union g $DEAD)) :ruleset cap_branches)
+
+(ruleset reduce)
+
+(rule ((= g (Explore topic)) (!= g $DEAD)
+       (explore-done topic art) (valid-artifact art) (explore-verified art))
+      ((union g $DONE))
+      :ruleset reduce)
+
+;; BRIDGE 1: RefineTerm(t) -> $DONE when `t` is well-typed, Proven (status=2), and clean!
+(rule ((= g (RefineTerm t)) (!= g $DEAD)
+       (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0))
+      ((union g $DONE))
+      :ruleset reduce)
+
+;; BRIDGE 2: RequireTerm(t, tag, pred) -> $DONE when `t` is Proven & clean AND a verified
+;; artifact refining `t` meets hard multi-objective `pred`! Yields on `tag` (never on $DONE!).
+(rule ((= g (RequireTerm t tag p)) (!= g $DEAD)
+       (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0)
+       (implements t a) (= a (ArtId name))
+       (valid-artifact a) (artifact-verified a)
+       (meets-pred name p))
+      ((tag-yield tag a) (union g $DONE))
+      :ruleset reduce)
+
+;; BRIDGE 3: WantDepTerm(t, slot) -> $DONE when `t` is Proven & clean AND its verified
+;; artifact actually `uses` the winning artifact bound to `slot`!
+(rule ((= g (WantDepTerm t slot)) (!= g $DEAD)
+       (well-typed t) (= (status t) 2) (= (epistemic-bad t) 0)
+       (selected-winner slot win_art) (valid-artifact win_art)
+       (implements t a) (valid-artifact a) (artifact-verified a)
+       (uses a win_art _facet))
+      ((union g $DONE))
+      :ruleset reduce)
+
+;; HTN dynamic refinement completion
+(rule ((= g (HtnTask hid)) (!= g $DEAD) (valid-refines hid _pid sub) (= sub $DONE))
+      ((union g $DONE)) :ruleset reduce)
+
+;; Graded epistemic Gate (guarded so capped/settled goals never merge $DONE == $DEAD)
+(rule ((= g (Gate h _k)) (!= g $DEAD) (valid-adjudicated h 1))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (Gate h _k)) (!= g $DONE) (valid-adjudicated h 2))
+      ((union g $DEAD)) :ruleset reduce)
+(rule ((= g (Gate h k)) (!= g $DEAD) (>= (sup-tier h) k) (< (ref-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (Gate h k)) (!= g $DONE) (>= (ref-tier h) k) (< (sup-tier h) k))
+      ((union g $DEAD)) :ruleset reduce)
+
+;; Plane 8: Valid negative / null-result hypothesis resolution (Done on clear support OR clear refutation)
+(rule ((= g (ResolveHyp h _k)) (!= g $DEAD) (valid-adjudicated h _o))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (ResolveHyp h k)) (!= g $DEAD) (>= (sup-tier h) k) (< (ref-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+(rule ((= g (ResolveHyp h k)) (!= g $DEAD) (>= (ref-tier h) k) (< (sup-tier h) k))
+      ((union g $DONE)) :ruleset reduce)
+
+;; Complete Goal combinator laws (guarded against $DONE/$DEAD collapse on capped composites)
+(rule ((= w (GAnd $DONE g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GAnd g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GAnd $DEAD _g)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (GAnd _g $DEAD)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (GAnd g g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+
+(rule ((= w (GOr $DONE _g)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (GOr _g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (GOr $DEAD g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GOr g $DEAD)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (GOr g g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+
+(rule ((= w (Fallback $DONE _b)) (!= w $DEAD) (!= w $DONE)) ((union w $DONE)) :ruleset reduce)
+(rule ((= w (Fallback $DEAD b)) (!= w $DEAD) (!= w $DONE)) ((union w b)) :ruleset reduce)
+
+(rule ((= w (Then $DONE g)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (Then $DEAD _g)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+(rule ((= w (Then g $DONE)) (!= w $DEAD) (!= w $DONE)) ((union w g)) :ruleset reduce)
+(rule ((= w (Then _g $DEAD)) (!= w $DONE) (!= w $DEAD)) ((union w $DEAD)) :ruleset reduce)
+
+;; Score settled OpenBestOf contenders via intensional perf-lo (Max) or -perf-hi (Min)
+;; (conservative bound: uses guaranteed worst-case lo for Max and hi for Min!)
+(rule ((= _g (OpenBestOf (Max) m _slot c))
+       (valid-candidate c _aid sub tag) (= sub $DONE)
+       (tag-yield tag a) (= a (ArtId name))
+       (valid-artifact a) (artifact-verified a) (artifact-rank a rank)
+       (= l (perf-lo name m)) (= h (perf-hi name m)) (<= l h))
+      ((candidate-score c a l)
+       (set (best-choice-score c) l)
+       (set (best-winner-rank c l) rank))
+      :ruleset reduce)
+
+(rule ((= _g (OpenBestOf (Min) m _slot c))
+       (valid-candidate c _aid sub tag) (= sub $DONE)
+       (tag-yield tag a) (= a (ArtId name))
+       (valid-artifact a) (artifact-verified a) (artifact-rank a rank)
+       (= l (perf-lo name m)) (= h (perf-hi name m)) (<= l h))
+      ((candidate-score c a (- 0.0 h))
+       (set (best-choice-score c) (- 0.0 h))
+       (set (best-winner-rank c (- 0.0 h)) rank))
+      :ruleset reduce)
+
+(ruleset rollup)
+
+(rule ((rollup-pass p) (= _g (HtnTask hid))) ((set (htn-state p hid) 0)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-refines hid _pid sub) (= sub $DONE)) ((set (htn-state p hid) 1)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-refines hid _pid sub) (!= sub $DONE) (!= sub $DEAD)) ((set (htn-state p hid) 2)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-refines hid _pid sub) (= sub $DEAD)) ((set (htn-state p hid) 4)) :ruleset rollup)
+
+(rule ((rollup-pass p) (= _g (OpenBestOf _d _m _slot c))) ((set (choice-state p c) 0)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-candidate c _aid sub _tag) (= sub $DONE)) ((set (choice-state p c) 1)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-candidate c _aid sub _tag) (!= sub $DONE) (!= sub $DEAD)) ((set (choice-state p c) 2)) :ruleset rollup)
+(rule ((rollup-pass p) (valid-candidate c _aid sub _tag) (= sub $DEAD)) ((set (choice-state p c) 4)) :ruleset rollup)
+
+(ruleset close)
+
+;; Deterministic OpenBestOf settlement (tie-broken by best-winner-rank)
+(rule ((rollup-pass p)
+       (= g (OpenBestOf _d _m slot c))
+       (!= g $DONE) (!= g $DEAD)
+       (choice-closed c)
+       (= (& (choice-state p c) 3) 1)
+       (candidate-score c win_art sc)
+       (= (best-choice-score c) sc)
+       (artifact-rank win_art rank)
+       (= (best-winner-rank c sc) rank))
+      ((selected-winner slot win_art)
+       (union g $DONE))
+      :ruleset close)
+
+(rule ((rollup-pass p) (= g (OpenBestOf _d _m _slot c))
+       (!= g $DONE) (!= g $DEAD)
+       (choice-closed c) (= (& (choice-state p c) 3) 0))
+      ((union g $DEAD)) :ruleset close)
+
+(rule ((rollup-pass p) (= g (HtnTask hid))
+       (!= g $DONE) (!= g $DEAD)
+       (htn-closed hid) (= (& (htn-state p hid) 3) 0))
+      ((union g $DEAD)) :ruleset close)
+
+;; --- 9. Quantitative SLA Diagnostics (`planning`) ---------------------------
+;; `perf-sla-achieved` strictly requires Proven (`>= 2`);
+;; `perf-sla-failed` is draft-inclusive (`valid-artifact` and `>= 0`).
+(relation perf-sla-achieved (String f64 f64 String))
+(relation perf-sla-failed (String f64 f64 String f64 f64))
+
+(ruleset planning)
+
+(rule ((want-sla m t_lo t_hi)
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (valid-artifact (ArtId name))
+       (not-stale (ArtId name))
+       (>= (artifact-status name) 2)
+       (<= l h) (>= l t_lo) (<= h t_hi))
+      ((perf-sla-achieved m t_lo t_hi name))
+      :ruleset planning)
+
+(rule ((want-sla m t_lo t_hi)
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (valid-artifact (ArtId name))
+       (>= (artifact-status name) 0)
+       (<= l h) (< l t_lo))
+      ((perf-sla-failed m t_lo t_hi name l h))
+      :ruleset planning)
+
+(rule ((want-sla m t_lo t_hi)
+       (= l (perf-lo name m)) (= h (perf-hi name m))
+       (valid-artifact (ArtId name))
+       (>= (artifact-status name) 0)
+       (<= l h) (> h t_hi))
+      ((perf-sla-failed m t_lo t_hi name l h))
+      :ruleset planning)
+
+;; --- 10. Plane 3: Demand-Driven Frontier, Leasing & Orphans (`frontier`) ----
+(relation active (Goal))
+(relation frontier-explore (String))
+(relation frontier-decompose (String))
+(relation frontier-pivot (String))
+(relation frontier-refine (Term))
+(relation frontier-verify (Artifact Term))
+(relation frontier-verify-explore (Artifact String))
+(relation frontier-revise (Artifact Term String))
+(relation frontier-test (Hyp i64))
+(relation frontier-reconcile (Hyp i64))
+(relation frontier-escalate (Goal))
+(relation worker-live (String))
+(relation worker-orphaned (String))
+(relation lease-conflict (Goal String String))
+
+(ruleset frontier)
+
+(rule ((root-goal g)) ((active g)) :ruleset frontier)
+(rule ((root-goal $DEAD)) ((frontier-escalate $DEAD)) :ruleset frontier)
+
+(rule ((= g (GAnd a b)) (active g) (!= g $DONE) (!= g $DEAD)) ((active a) (active b)) :ruleset frontier)
+(rule ((= g (GOr a b)) (active g) (!= g $DONE) (!= g $DEAD)) ((active a) (active b)) :ruleset frontier)
+(rule ((= g (Fallback a _b)) (active g) (!= g $DONE) (!= g $DEAD)) ((active a)) :ruleset frontier)
+(rule ((= g (Then a _b)) (active g) (!= g $DONE) (!= g $DEAD)) ((active a)) :ruleset frontier)
+(rule ((= g (HtnTask hid)) (active g) (!= g $DONE) (!= g $DEAD) (valid-refines hid _pid sub))
+      ((active sub)) :ruleset frontier)
+(rule ((= g (OpenBestOf _d _m _slot c)) (active g) (!= g $DONE) (!= g $DEAD) (valid-candidate c _aid sub _tag))
+      ((active sub)) :ruleset frontier)
+
+(rule ((= g (Explore topic)) (active g) (!= g $DONE) (!= g $DEAD) (goal-unleased g))
+      ((frontier-explore topic)) :ruleset frontier)
+
+(rule ((= g (Explore topic)) (active g) (!= g $DONE) (!= g $DEAD)
+       (explore-done topic a) (valid-artifact a) (not-stale a) (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify-explore a topic)) :ruleset frontier)
+
+(rule ((final-pass p) (= g (HtnTask hid)) (active g) (!= g $DONE) (!= g $DEAD)
+       (= (htn-state p hid) 0) (htn-open hid) (goal-unleased g))
+      ((frontier-decompose hid)) :ruleset frontier)
+
+(rule ((final-pass p) (= g (HtnTask hid)) (active g) (!= g $DONE) (!= g $DEAD)
+       (= (htn-state p hid) 4) (htn-open hid) (goal-unleased g))
+      ((frontier-pivot hid)) :ruleset frontier)
+
+;; Active unresolved Terms -> frontier-refine (extracting Term yields exact unsolved Specs!)
+(rule ((= g (RefineTerm t)) (active g) (!= g $DONE) (!= g $DEAD) (goal-unleased g))
+      ((frontier-refine t)) :ruleset frontier)
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD) (goal-unleased g))
+      ((frontier-refine t)) :ruleset frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD) (goal-unleased g))
+      ((frontier-refine t)) :ruleset frontier)
+
+;; Active unverified artifacts refining an active Term -> frontier-verify
+(rule ((= g (RefineTerm t)) (active g) (!= g $DONE) (!= g $DEAD)
+       (implements t a) (valid-artifact a) (not-stale a) (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify a t)) :ruleset frontier)
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD)
+       (implements t a) (valid-artifact a) (not-stale a) (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify a t)) :ruleset frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD)
+       (implements t a) (valid-artifact a) (not-stale a) (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify a t)) :ruleset frontier)
+
+;; Non-stale rejected artifacts -> frontier-revise
+(rule ((= g (RefineTerm t)) (active g) (!= g $DONE) (!= g $DEAD)
+       (review-rejected a t fb) (valid-artifact a) (not-stale a))
+      ((frontier-revise a t fb)) :ruleset frontier)
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD)
+       (review-rejected a t fb) (valid-artifact a) (not-stale a))
+      ((frontier-revise a t fb)) :ruleset frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD)
+       (review-rejected a t fb) (valid-artifact a) (not-stale a))
+      ((frontier-revise a t fb)) :ruleset frontier)
+
+;; Graded epistemic test & reconcile frontiers
+(rule ((= g (Gate h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (< (sup-tier h) k) (< (ref-tier h) k) (goal-unleased g))
+      ((frontier-test h k)) :ruleset frontier)
+(rule ((= g (Gate h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (>= (sup-tier h) k) (>= (ref-tier h) k))
+      ((frontier-reconcile h k)) :ruleset frontier)
+(rule ((= g (ResolveHyp h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (< (sup-tier h) k) (< (ref-tier h) k) (goal-unleased g))
+      ((frontier-test h k)) :ruleset frontier)
+(rule ((= g (ResolveHyp h k)) (active g) (!= g $DONE) (!= g $DEAD)
+       (>= (sup-tier h) k) (>= (ref-tier h) k))
+      ((frontier-reconcile h k)) :ruleset frontier)
+
+;; Worker liveness, orphans, and canonical e-class lease conflicts
+(rule ((worker-goal w g) (active g) (!= g $DONE) (!= g $DEAD))
+      ((worker-live w)) :ruleset frontier)
+(rule ((worker-goal w $DONE)) ((worker-orphaned w)) :ruleset frontier)
+(rule ((worker-goal w $DEAD)) ((worker-orphaned w)) :ruleset frontier)
+(rule ((worker-goal w1 g) (worker-goal w2 g) (!= w1 w2) (!= g $DONE) (!= g $DEAD))
+      ((lease-conflict g w1 w2)) :ruleset frontier)
+
+;; --- 11. Plane 4: Static Workflow & Session Protocol Verification -----------
+(relation slot-bound (String))
+(relation slot-wanted (String))
+(relation slot-unbound (String))                        ;; stratified complement
+(relation proto-error (String String String))           ;; (kind, target, detail)
+
+;; Explicit choreographic checks (optional richer protocol steps)
+(relation proto-step (String String String String String)) ;; (pid, from_role, to_role, msg_kind, payload)
+(relation proto-branch-proj (String String String String)) ;; (pid, role, branch_a_obs, branch_b_obs)
+(relation proto-wait (String String String))            ;; (pid, waiter_role, waited_role)
+(relation proto-wait-reach (String String String))
+(relation proto-has-mech (String))
+(relation proto-ends (String))
+(relation proto-missing-mech-cand (String))             ;; stratified: proto-ends && !proto-has-mech
+
+(ruleset proto)
+
+;; Automatically collect all slots bound by OpenBestOf and wanted by WantDepTerm
+(rule ((= _g (OpenBestOf _d _m slot _c)))
+      ((slot-bound slot))
+      :ruleset proto)
+
+;; Plane 8: Proxy metric guard — OpenBestOf cannot select a winner on a Proxy metric
+(rule ((= _g (OpenBestOf _d m _slot (ChoiceId c)))
+       (metric-role m "proxy"))
+      ((proto-error "proxy-choice-metric" c "OpenBestOf cannot select a winner on a Proxy metric — use a Gold downstream metric"))
+      :ruleset proto)
+
+(rule ((= _g (WantDepTerm _t slot)))
+      ((slot-wanted slot))
+      :ruleset proto)
+
+;; Explicit choreography checks:
+;; 1. Self-handoff / self-approval role violation
+(rule ((proto-step pid r r msg _p))
+      ((proto-error "role-violation" pid msg))
+      :ruleset proto)
+
+;; 2. Builder forging Critic pass
+(rule ((proto-step pid "builder" _to "pass_critic" p))
+      ((proto-error "role-violation" pid p))
+      :ruleset proto)
+
+;; 3. Track PassMech presence
+(rule ((proto-step pid _f _t "pass_mech" _p))
+      ((proto-has-mech pid))
+      :ruleset proto)
+
+;; 4. Unprojectable branch on non-participating role -> explicit error
+(rule ((proto-branch-proj pid role obs_a obs_b) (!= obs_a obs_b))
+      ((proto-error "unprojectable-branch" pid role))
+      :ruleset proto)
+
+;; 5. Head-of-line wait-edge cycle -> deadlock (never confuses sequential steps)
+(rule ((proto-wait pid a b))
+      ((proto-wait-reach pid a b))
+      :ruleset proto)
+(rule ((proto-wait-reach pid a b) (proto-wait pid b c))
+      ((proto-wait-reach pid a c))
+      :ruleset proto)
+(rule ((proto-wait-reach pid a a))
+      ((proto-error "deadlock" pid a))
+      :ruleset proto)
+
+(ruleset proto_strat)
+
+(rule ((slot-wanted slot) (slot-unbound slot))
+      ((proto-error "slot-mismatch" slot "WantDep slot never bound by any OpenBestOf"))
+      :ruleset proto_strat)
+
+(rule ((proto-missing-mech-cand pid))
+      ((proto-error "missing-pass" pid "Protocol reaches End without PassMech"))
+      :ruleset proto_strat)
+
+;; --- 12. Plane 5: Pre-Merge Patch Commutation & Sheaf Multi-Worktree Gluing -
+;; Patch hunks attached to artifacts: (art_id, file, sym, start, end) half-open [start, end)
+(relation art-hunk (Artifact String String i64 i64))
+(relation merge-pair (Artifact Artifact))
+(relation patch-conflict (Artifact Artifact String String i64 i64)) ;; (a1, a2, file, sym, ov_start, ov_end)
+(relation patch-pair-conflicted (Artifact Artifact))
+(relation patch-merge-clean (Artifact Artifact))        ;; stratified: merge-pair && !conflicted
+
+;; Sheaf local sections attached to artifacts: (art_id, region, key, val)
+(relation worktree-section (Artifact String String String))
+(relation gluing-obstruction (String Artifact Artifact String String String)) ;; (region, a1, a2, key, v1, v2)
+(relation sheaf-pair-obstructed (Artifact Artifact))
+(relation sheaf-glued (Artifact Artifact))              ;; stratified: merge-pair && !obstructed
+
+;; Cross-pillar merge readiness & automatic taint of obstructed integrations
+(relation merge-ready (Artifact Artifact))
+(relation merge-blocked (Artifact Artifact String))
+
+(ruleset patch_sheaf)
+
+;; Auto-discover merge pairs when a valid non-stale integrating artifact `uses`
+;; two distinct valid non-stale worktree artifacts
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (!= a1 a2)
+       (valid-artifact integ) (not-stale integ)
+       (valid-artifact a1) (not-stale a1)
+       (valid-artifact a2) (not-stale a2))
+      ((merge-pair a1 a2))
+      :ruleset patch_sheaf)
+
+;; ParMerge(p, p) idempotence — self-merge is ALWAYS clean
+(rule ((merge-pair a a))
+      ((patch-merge-clean a a) (sheaf-glued a a))
+      :ruleset patch_sheaf)
+
+;; Overlapping patch hunks on same file across distinct artifacts -> localized Conflictor
+(rule ((merge-pair a1 a2) (!= a1 a2)
+       (art-hunk a1 file sym1 s1 e1)
+       (art-hunk a2 file _sym2 s2 e2)
+       (< s1 e2) (< s2 e1))
+      ((patch-conflict a1 a2 file sym1 (max s1 s2) (min e1 e2))
+       (patch-pair-conflicted a1 a2))
+      :ruleset patch_sheaf)
+
+;; Sheaf overlap disagreement: two distinct artifacts in a merge-pair disagree on (region, key)
+(rule ((merge-pair a1 a2) (!= a1 a2)
+       (worktree-section a1 reg k v1)
+       (worktree-section a2 reg k v2)
+       (!= v1 v2))
+      ((gluing-obstruction reg a1 a2 k v1 v2)
+       (sheaf-pair-obstructed a1 a2))
+      :ruleset patch_sheaf)
+
+;; Any integrating artifact blindly merging two conflicted or sheaf-obstructed artifacts
+;; is automatically tainted BEFORE `valid-artifact` stratification — blocking premature Done!
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (patch-pair-conflicted a1 a2))
+      ((tainted-all integ) (tainted-facet integ "*")
+       (merge-blocked a1 a2 "patch-conflict"))
+      :ruleset patch_sheaf)
+
+(rule ((uses integ a1 _f1) (uses integ a2 _f2) (sheaf-pair-obstructed a1 a2))
+      ((tainted-all integ) (tainted-facet integ "*")
+       (merge-blocked a1 a2 "sheaf-gluing-obstruction"))
+      :ruleset patch_sheaf)
+
+(rule ((merge-pair a1 a2) (patch-pair-conflicted a1 a2))
+      ((merge-blocked a1 a2 "patch-conflict"))
+      :ruleset patch_sheaf)
+
+(rule ((merge-pair a1 a2) (sheaf-pair-obstructed a1 a2))
+      ((merge-blocked a1 a2 "sheaf-gluing-obstruction"))
+      :ruleset patch_sheaf)
+
+(ruleset taint_cleanup)
+
+(rule ((tainted-all a))
+      ((delete (valid-artifact a)) (delete (not-stale a)))
+      :ruleset taint_cleanup)
+(rule ((tainted-facet a f))
+      ((delete (valid-facet a f)))
+      :ruleset taint_cleanup)
+(rule ((tainted-all a) (valid-facet a f))
+      ((delete (valid-facet a f)))
+      :ruleset taint_cleanup)
+
+(ruleset merge_strat)
+
+(rule ((merge-pair a1 a2) (patch-merge-clean a1 a2) (sheaf-glued a1 a2)
+       (valid-artifact a1) (not-stale a1)
+       (valid-artifact a2) (not-stale a2))
+      ((merge-ready a1 a2))
+      :ruleset merge_strat)
+
+;; --- 13. Plane 6a: Conservative Provenance Semiring K ([0,1], max, min, 0, 1) ---
+(datatype K
+  (KZero)
+  (KOne)
+  (KTok String String i64 f64)      ;; (art_id, facet, tier, conf)
+  (KAdd K K)
+  (KMul K K))
+
+(function prov (Term) K :merge (KAdd old new))
+(function k-tier (K) i64 :merge (max old new))
+(function k-conf (K) f64 :merge (max old new))
+(relation art-conf (String f64))
+(relation term-prov-zero (Term))
+
+(ruleset semiring)
+
+;; Semiring identities & 0-annihilation (no AC/distributivity blow-up!)
+(rewrite (KMul (KZero) _k) (KZero) :ruleset semiring)
+(rewrite (KMul _k (KZero)) (KZero) :ruleset semiring)
+(rewrite (KMul (KOne) k) k :ruleset semiring)
+(rewrite (KMul k (KOne)) k :ruleset semiring)
+(rewrite (KAdd (KZero) k) k :ruleset semiring)
+(rewrite (KAdd k (KZero)) k :ruleset semiring)
+(rewrite (KAdd k k) k :ruleset semiring)
+
+;; Flawed artifact/facet annihilates its provenance token to KZero!
+(rule ((flawed (ArtId name) f _r) (= k (KTok name f _t _c)))
+      ((union k (KZero)))
+      :ruleset semiring)
+(rule ((tainted-all (ArtId name)) (= k (KTok name _f _t _c)))
+      ((union k (KZero)))
+      :ruleset semiring)
+
+;; Seed K-tokens for verified/tested implementing artifacts
+(rule ((implements spec (ArtId name))
+       (= st (artifact-status name))
+       (>= st 1)
+       (art-conf name conf))
+      ((set (prov spec) (KTok name "*" st conf)))
+      :ruleset semiring)
+
+;; Compose & And multiply provenance along sequential/conjunctive edges
+(rule ((= t (Compose a b)) (= ka (prov a)) (= kb (prov b)))
+      ((set (prov t) (KMul ka kb)))
+      :ruleset semiring)
+(rule ((= t (And a b)) (= ka (prov a)) (= kb (prov b)))
+      ((set (prov t) (KMul ka kb)))
+      :ruleset semiring)
+
+;; Conservative idempotent semiring homomorphism (no noisy-OR over-counting):
+;;   KAdd -> (max tier, max conf)
+;;   KMul -> (min tier, min conf)
+(rule ((= k (KZero))) ((set (k-tier k) 0) (set (k-conf k) 0.0)) :ruleset semiring)
+(rule ((= k (KOne)))  ((set (k-tier k) 2) (set (k-conf k) 1.0)) :ruleset semiring)
+(rule ((= k (KTok _a _f t c))) ((set (k-tier k) t) (set (k-conf k) c)) :ruleset semiring)
+(rule ((= k (KMul x y)) (= tx (k-tier x)) (= ty (k-tier y)) (= cx (k-conf x)) (= cy (k-conf y)))
+      ((set (k-tier k) (min tx ty)) (set (k-conf k) (min cx cy)))
+      :ruleset semiring)
+(rule ((= k (KAdd x y)) (= tx (k-tier x)) (= ty (k-tier y)) (= cx (k-conf x)) (= cy (k-conf y)))
+      ((set (k-tier k) (max tx ty)) (set (k-conf k) (max cx cy)))
+      :ruleset semiring)
+
+(rule ((= k (prov t)) (= k (KZero)))
+      ((term-prov-zero t))
+      :ruleset semiring)
+
+;; --- 14. Plane 6b: Liquid Compositional Interval SLA Types ------------------
+;; Quantitative interval bounds on any Term (atomic or composite Compose/And)
+(function t-lat-lo (Term) f64 :merge (max old new))
+(function t-lat-hi (Term) f64 :merge (min old new))
+(function t-mem-lo (Term) f64 :merge (max old new))
+(function t-mem-hi (Term) f64 :merge (min old new))
+(function t-tput-lo (Term) f64 :merge (max old new))
+(function t-tput-hi (Term) f64 :merge (min old new))
+
+;; Target Liquid SLA attached to a Term: (term, max_lat, max_mem, min_tput)
+(relation liquid-sla (Term f64 f64 f64))
+(relation sla-infeasible (Term String))
+(relation liquid-subty-ok (Term))
+
+(ruleset liquid)
+
+;; Compose: lat adds, mem = max (sequential), tput = min (bottleneck)
+(rule ((= t (Compose a b))
+       (= la0 (t-lat-lo a)) (= lb0 (t-lat-lo b))
+       (= la1 (t-lat-hi a)) (= lb1 (t-lat-hi b)))
+      ((set (t-lat-lo t) (+ la0 lb0))
+       (set (t-lat-hi t) (+ la1 lb1)))
+      :ruleset liquid)
+(rule ((= t (Compose a b))
+       (= ma0 (t-mem-lo a)) (= mb0 (t-mem-lo b))
+       (= ma1 (t-mem-hi a)) (= mb1 (t-mem-hi b)))
+      ((set (t-mem-lo t) (max ma0 mb0))
+       (set (t-mem-hi t) (max ma1 mb1)))
+      :ruleset liquid)
+(rule ((= t (Compose a b))
+       (= ta0 (t-tput-lo a)) (= tb0 (t-tput-lo b))
+       (= ta1 (t-tput-hi a)) (= tb1 (t-tput-hi b)))
+      ((set (t-tput-lo t) (min ta0 tb0))
+       (set (t-tput-hi t) (min ta1 tb1)))
+      :ruleset liquid)
+
+;; And: lat = max (parallel), mem adds (concurrent), tput = min
+(rule ((= t (And a b))
+       (= la0 (t-lat-lo a)) (= lb0 (t-lat-lo b))
+       (= la1 (t-lat-hi a)) (= lb1 (t-lat-hi b)))
+      ((set (t-lat-lo t) (max la0 lb0))
+       (set (t-lat-hi t) (max la1 lb1)))
+      :ruleset liquid)
+(rule ((= t (And a b))
+       (= ma0 (t-mem-lo a)) (= mb0 (t-mem-lo b))
+       (= ma1 (t-mem-hi a)) (= mb1 (t-mem-hi b)))
+      ((set (t-mem-lo t) (+ ma0 mb0))
+       (set (t-mem-hi t) (+ ma1 mb1)))
+      :ruleset liquid)
+(rule ((= t (And a b))
+       (= ta0 (t-tput-lo a)) (= tb0 (t-tput-lo b))
+       (= ta1 (t-tput-hi a)) (= tb1 (t-tput-hi b)))
+      ((set (t-tput-lo t) (min ta0 tb0))
+       (set (t-tput-hi t) (min ta1 tb1)))
+      :ruleset liquid)
+
+;; Pre-test infeasibility: best-case guaranteed worse than Liquid SLA -> block & raise epistemic-bad!
+(rule ((liquid-sla t max_lat _max_mem _min_tput) (= l0 (t-lat-lo t)) (> l0 max_lat))
+      ((sla-infeasible t "latency") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+(rule ((liquid-sla t _max_lat max_mem _min_tput) (= m0 (t-mem-lo t)) (> m0 max_mem))
+      ((sla-infeasible t "memory") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+(rule ((liquid-sla t _max_lat _max_mem min_tput) (= th (t-tput-hi t)) (< th min_tput))
+      ((sla-infeasible t "throughput") (set (epistemic-bad t) 1))
+      :ruleset liquid)
+
+;; Liquid subtyping satisfied: worst-case guaranteed within SLA!
+(rule ((liquid-sla t max_lat max_mem min_tput)
+       (= l1 (t-lat-hi t)) (<= l1 max_lat)
+       (= m1 (t-mem-hi t)) (<= m1 max_mem)
+       (= t0 (t-tput-lo t)) (>= t0 min_tput))
+      ((liquid-subty-ok t))
+      :ruleset liquid)
+
+;; --- 15. Plane 7: Algebraic Divide-and-Conquer ------------------------------
+(relation spec-decomposed (String Term))
+(relation term-is-composite (Term))
+(relation term-is-atomic (Term))                        ;; stratified: Spec && !term-is-composite
+(relation term-leased (Term))
+(relation term-unleased (Term))                         ;; stratified: Spec && !term-leased
+(relation term-no-pending-verify (Term))                ;; stratified: Spec && no valid non-stale unverified non-rejected impl
+(relation active-term (Term))
+(relation frontier-refine-leaf (String))
+(relation frontier-integrate (Term))
+(relation undecomposed-contender (String))
+
+(ruleset decompose)
+
+;; Mark composite terms
+(rule ((= t (Compose _a _b))) ((term-is-composite t)) :ruleset decompose)
+(rule ((= t (And _a _b)))     ((term-is-composite t)) :ruleset decompose)
+(rule ((= t (App _f _x)))     ((term-is-composite t)) :ruleset decompose)
+
+;; Type-safe mid-run decomposition
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (well-typed sp) (well-typed body)
+       (= (dom sp) (dom body))
+       (= (cod sp) (cod body)))
+      ((union sp body))
+      :ruleset decompose)
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (= ds (dom sp)) (= db (dom body)) (!= ds db))
+      ((sig-mismatch sp body))
+      :ruleset decompose)
+(rule ((spec-decomposed s body)
+       (= sp (Spec (Atom s)))
+       (= cs (cod sp)) (= cb (cod body)) (!= cs cb))
+      ((sig-mismatch sp body))
+      :ruleset decompose)
+
+(ruleset dc_frontier)
+
+;; Seed active-term from active non-Done/non-Dead Term-bridged goals
+(rule ((= g (RefineTerm t)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD))
+      ((active-term t))
+      :ruleset dc_frontier)
+
+;; Propagate active-term recursively down composite terms
+(rule ((active-term t) (= t (Compose a b)))
+      ((active-term a) (active-term b))
+      :ruleset dc_frontier)
+(rule ((active-term t) (= t (And a b)))
+      ((active-term a) (active-term b))
+      :ruleset dc_frontier)
+(rule ((active-term t) (= t (App f x)))
+      ((active-term f) (active-term x))
+      :ruleset dc_frontier)
+
+;; Atomic leaf specs ready for parallel refinement (excludes specs already awaiting verification)
+(rule ((active-term t) (= t (Spec (Atom s)))
+       (term-is-atomic t) (< (status t) 2) (term-unleased t)
+       (term-no-pending-verify t))
+      ((frontier-refine-leaf s))
+      :ruleset dc_frontier)
+
+;; Composite contender/consumer whose leaves are all Proven & clean -> ready for integration & eval_perf
+(rule ((= g (RequireTerm t _tag _p)) (active g) (!= g $DONE) (!= g $DEAD)
+       (term-is-composite t) (= (status t) 2) (= (epistemic-bad t) 0) (goal-unleased g))
+      ((frontier-integrate t))
+      :ruleset dc_frontier)
+(rule ((= g (WantDepTerm t _slot)) (active g) (!= g $DONE) (!= g $DEAD)
+       (term-is-composite t) (= (status t) 2) (= (epistemic-bad t) 0) (goal-unleased g))
+      ((frontier-integrate t))
+      :ruleset dc_frontier)
+
+;; Verify & revise artifacts implementing ANY active sub-term (including leaves!)
+(rule ((active-term t) (implements t a) (valid-artifact a) (not-stale a)
+       (artifact-unverified a) (artifact-not-rejected a))
+      ((frontier-verify a t))
+      :ruleset dc_frontier)
+(rule ((active-term t) (< (status t) 2) (review-rejected a t fb) (valid-artifact a) (not-stale a))
+      ((frontier-revise a t fb))
+      :ruleset dc_frontier)
+
+;; Worker liveness on leaf RefineTerm leases (guarded against $DONE/$DEAD e-class contagion)
+(rule ((worker-goal w g) (= g (RefineTerm t)) (!= g $DONE) (!= g $DEAD)
+       (active-term t) (< (status t) 2))
+      ((worker-live w))
+      :ruleset dc_frontier)
+
+;; Host-agnostic advisory: active OpenBestOf candidate still atomic and unproven (non-blocking)
+(rule ((= g (OpenBestOf _d _m _slot c)) (active g) (!= g $DONE) (!= g $DEAD)
+       (valid-candidate c _aid sub _tag)
+       (= sub (RequireTerm t _rtag _p))
+       (!= sub $DONE) (!= sub $DEAD)
+       (= t (Spec (Atom s)))
+       (term-is-atomic t)
+       (< (status t) 2))
+      ((undecomposed-contender s))
+      :ruleset dc_frontier)
+
+;; --- 16. Plane 7b: Cycle Reachability & Inactive Goal/Term Detection --------
+(relation plan-goal (Goal))
+(relation inactive-goal (Goal))
+(relation inactive-term (Term))
+
+(ruleset plan_reach)
+(rule ((root-goal g)) ((plan-goal g)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (GAnd a b)))     ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (GOr a b)))      ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (Fallback a b))) ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (Then a b)))     ((plan-goal a) (plan-goal b)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (HtnTask hid)) (valid-refines hid _pid sub))
+      ((plan-goal sub)) :ruleset plan_reach)
+(rule ((plan-goal g) (!= g $DONE) (!= g $DEAD) (= g (OpenBestOf _d _m _slot c)) (valid-candidate c _aid sub _tag))
+      ((plan-goal sub)) :ruleset plan_reach)
+
+(ruleset inactive)
+(rule ((inactive-goal g) (= g (RefineTerm t)))         ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-goal g) (= g (RequireTerm t _tag _p))) ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-goal g) (= g (WantDepTerm t _slot)))  ((inactive-term t)) :ruleset inactive)
+(rule ((inactive-term t) (= t (Compose a b))) ((inactive-term a) (inactive-term b)) :ruleset inactive)
+(rule ((inactive-term t) (= t (And a b)))     ((inactive-term a) (inactive-term b)) :ruleset inactive)
+(rule ((inactive-term t) (= t (App f x)))     ((inactive-term f) (inactive-term x)) :ruleset inactive)
+
+;; --- 17. Plane 6c: Blocked-Choice Diagnostic & Galois Hazard Mask -----------
+(relation choice-blocked (Choice))
+;; Bitmask: 1=open_frontier, 2=contradiction/flaky, 4=sla_infeasible/type_err,
+;;          8=patch_conflict/sheaf_obstruction, 16=proto_error, 32=choice_blocked
+(function session-hazards (i64) i64 :merge (| old new))
+
+(ruleset hazards)
+
+(rule ((final-pass p) (= g (OpenBestOf _d _m _slot c))
+       (active g)
+       (!= g $DONE) (!= g $DEAD)
+       (choice-closed c)
+       (= (& (choice-state p c) 2) 2))
+      ((choice-blocked c))
+      :ruleset hazards)
+
+;; Seed session-hazards(0) = 0
+(rule ((final-pass _p)) ((set (session-hazards 0) 0)) :ruleset hazards)
+
+(rule ((frontier-explore _t))        ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-decompose _h))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-refine _t))         ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-refine-leaf _s))    ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-integrate _t))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-verify _a _t))      ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((frontier-revise _a _t _fb))  ((set (session-hazards 0) 1))  :ruleset hazards)
+(rule ((contradicted _t))            ((set (session-hazards 0) 2))  :ruleset hazards)
+(rule ((perf-contradicted _a _m))    ((set (session-hazards 0) 2))  :ruleset hazards)
+(rule ((sla-infeasible _t _r))       ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((type-error _t _a _b))        ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((sig-mismatch _a _b))         ((set (session-hazards 0) 4))  :ruleset hazards)
+(rule ((patch-conflict _a _b _f _s _l _h)) ((set (session-hazards 0) 8)) :ruleset hazards)
+(rule ((gluing-obstruction _r _a _b _k _v1 _v2)) ((set (session-hazards 0) 8)) :ruleset hazards)
+(rule ((proto-error _k _t _d))       ((set (session-hazards 0) 16)) :ruleset hazards)
+(rule ((choice-blocked _c))          ((set (session-hazards 0) 32)) :ruleset hazards)
