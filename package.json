@@ -3,9 +3,22 @@
   "version": "0.7.0",
   "private": true,
   "type": "module",
-  "description": "Algebraic e-graph memory Pi package and subzero swarm skills (coordinator, explorer, builder, critic)",
+  "description": "Algebraic e-graph memory Pi package and subzero swarm skills (seed, coordinator, explorer, builder, critic)",
   "pi": {
-    "extensions": ["./extensions/pi/index.mjs"],
-    "skills": ["./skills"]
+    "extensions": [
+      "./extensions/pi/index.mjs"
+    ],
+    "skills": [
+      "./skills/egg-mind-seed",
+      "./skills/egg-mind-coordinator"
+    ]
+  },
+  "scripts": {
+    "postinstall": "node scripts/ensure-bin.mjs",
+    "build:bin": "node scripts/ensure-bin.mjs --force",
+    "release:pi:build": "node scripts/build-pi-package.mjs",
+    "release:pi:branch": "node scripts/publish-pi-branch.mjs",
+    "release:pi:publish": "node scripts/publish-pi-branch.mjs --push",
+    "test:pi": "node extensions/pi/test.mjs"
   }
 }

@@ -58,6 +58,8 @@ import {
   writeJsonFile,
 } from './lib/state.mjs';
 import {
+  EXT_DIR,
+  PKG_ROOT,
   buildCompactionStateCard,
   extractFrontierLeaves,
   fail,
@@ -2505,9 +2507,9 @@ export default function registerEggMemory(pi) {
     },
   });
 
-  // Slash command `/egg` for zero-token inspection, seed discovery, kickoff launch, init, & reset
+  // Slash command `/egg` for zero-token inspection, seed discovery, kickoff launch, setup, init, & reset
   pi.registerCommand?.('egg', {
-    description: 'Inspect or run egg-mind: /egg [status | seed [idea/paths] | start [kickoff.md] | help | init <idea> | reset]',
+    description: 'Inspect or run egg-mind: /egg [status | seed [idea/paths] | start [kickoff.md] | setup | help | init <idea> | reset]',
     async handler(rawArgs, ctx) {
       const root = resolveRoot(ctx, cwd);
       const trimmed = (rawArgs || '').trim();
@@ -2528,6 +2530,7 @@ export default function registerEggMemory(pi) {
               '  /egg [status]            Show current egg-mind frontier & lease handles',
               '  /egg seed [idea/paths]   Start interactive /skill:egg-mind-seed discovery (-> .agents/egg-mind/)',
               '  /egg start [path]        Launch coordinator from .agents/egg-mind/kickoff.md (zero copy-paste)',
+              '  /egg setup               Print resolved binary status & subzero.yaml paths for this install',
               '  /egg help                Show this usage summary',
               '  /egg init <idea>         Initialize fresh .egg-memory/state.jsonl',
               '  /egg reset               Remove .egg-memory/state.jsonl and sidecars',
@@ -2535,6 +2538,31 @@ export default function registerEggMemory(pi) {
               '       egg_submit, egg_verify, egg_observe, egg_close, egg_next_step, egg_interfaces, egg_inspect',
               'Skills: /skill:egg-mind-seed, /skill:egg-mind-coordinator',
             ].join('\n')
+          );
+        } else if (sub === 'setup') {
+          const bin = resolveEggBin();
+          const binOk = existsSync(bin);
+          const extEntry = path.join(EXT_DIR, 'index.mjs');
+          const skillsDir = path.join(PKG_ROOT, 'skills');
+          notify(
+            [
+              `egg-mind package : ${PKG_ROOT}`,
+              `native binary    : ${binOk ? `OK (${bin})` : `MISSING (${bin}) — run \`cd "${PKG_ROOT}" && npm run build:bin\``}`,
+              '',
+              'Global ~/.agents/subzero.yaml:',
+              '  hosts:',
+              '    pi:',
+              '      named_extensions:',
+              `        egg-mind: ${extEntry}`,
+              '',
+              'Project .agents/subzero.yaml skills:',
+              '  require_agent: true',
+              '  skills:',
+              `    egg-mind-explorer: ${path.join(skillsDir, 'egg-mind-explorer')}`,
+              `    egg-mind-builder:  ${path.join(skillsDir, 'egg-mind-builder')}`,
+              `    egg-mind-critic:   ${path.join(skillsDir, 'egg-mind-critic')}`,
+            ].join('\n'),
+            binOk ? 'info' : 'warning'
           );
         } else if (sub === 'seed') {
           if (typeof ctx?.isIdle === 'function' && !ctx.isIdle()) {

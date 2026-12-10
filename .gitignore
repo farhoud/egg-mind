@@ -1,4 +1,6 @@
 /target
+/bin
+/dist-pi-package
 .egg-memory/
 node_modules/
 .DS_Store

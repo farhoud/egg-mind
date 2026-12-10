@@ -21,35 +21,40 @@ import {
 } from './state.mjs';
 
 const execFileAsync = promisify(execFile);
-const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const PKG_ROOT = path.resolve(EXT_DIR, '..', '..');
 
 /**
  * Resolve the native `egg_mind` binary in priority order:
  *   1. `process.env.EGG_MIND_BIN`
- *   2. `<EXT_DIR>/bin/egg_mind`
- *   3. `<EXT_DIR>/../../target/release/egg_mind`
- *   4. `<EXT_DIR>/../../target/debug/egg_mind`
+ *   2. `<PKG_ROOT>/bin/egg_mind-<platform>-<arch>` (pi-package postinstall binary)
+ *   3. `<EXT_DIR>/bin/egg_mind`
+ *   4. `<PKG_ROOT>/target/release/egg_mind`
+ *   5. `<PKG_ROOT>/target/debug/egg_mind`
  */
 export function resolveEggBin() {
   if (process.env.EGG_MIND_BIN && process.env.EGG_MIND_BIN.trim()) {
     return process.env.EGG_MIND_BIN.trim();
   }
+  const exe = process.platform === 'win32' ? '.exe' : '';
+  const platformBin = `egg_mind-${process.platform}-${process.arch}${exe}`;
   const candidates = [
-    path.join(EXT_DIR, 'bin', 'egg_mind'),
-    path.resolve(EXT_DIR, '..', '..', 'target', 'release', 'egg_mind'),
-    path.resolve(EXT_DIR, '..', '..', 'target', 'debug', 'egg_mind'),
+    path.join(PKG_ROOT, 'bin', platformBin),
+    path.join(EXT_DIR, 'bin', `egg_mind${exe}`),
+    path.join(PKG_ROOT, 'target', 'release', `egg_mind${exe}`),
+    path.join(PKG_ROOT, 'target', 'debug', `egg_mind${exe}`),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  return candidates[1];
+  return candidates[2];
 }
 
 export async function runEgg(root, args) {
   const bin = resolveEggBin();
   if (!existsSync(bin)) {
     throw new Error(
-      `egg_mind binary not found at ${bin}. Set EGG_MIND_BIN or run \`cargo build --release\` in the egg-mind repository.`
+      `egg_mind binary not found at ${bin}. Run \`npm run build:bin\` inside ${PKG_ROOT} (requires Rust/cargo), or set EGG_MIND_BIN=/path/to/egg_mind.`
     );
   }
   try {

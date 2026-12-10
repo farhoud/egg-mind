@@ -2608,7 +2608,14 @@ async function testV063Fixes() {
     assert.equal(sentUserMsgs.length, 2);
     assert.equal(sentUserMsgs[1], 'Load `/skill:egg-mind-coordinator` and run cycle_1.');
 
-    console.log('PASS [Suite 9]: v0.6.3 fixes (Pred::Le, egg_interfaces draft fallback & suffix strip, validateArtId, uses coercion/path guard, observe_ext leaf:, optional eval_perf hi, artifact lineage, durable /tmp spill, post-egg_init context invariants, /egg seed & /egg start)');
+    // `/egg setup` prints resolved package root, binary status, and subzero.yaml snippets
+    await eggCmd.handler('setup', idleCtx);
+    const setupMsg = cmdNotifies.at(-1)?.m || '';
+    assert.match(setupMsg, /egg-mind package\s*:/);
+    assert.match(setupMsg, /native binary\s*: OK \(/);
+    assert.match(setupMsg, /egg-mind-builder:/);
+
+    console.log('PASS [Suite 9]: v0.6.3 fixes (Pred::Le, egg_interfaces draft fallback & suffix strip, validateArtId, uses coercion/path guard, observe_ext leaf:, optional eval_perf hi, artifact lineage, durable /tmp spill, post-egg_init context invariants, /egg seed/start/setup)');
   } finally {
     delete process.env.EGG_DISABLE_PROMPT_INJECT;
     delete process.env.EGG_DISABLE_COMPACT_CARD;

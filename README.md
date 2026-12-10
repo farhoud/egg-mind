@@ -98,9 +98,23 @@ $BIN "$LOG" set-sla p95_ms 0.0 25.0
 $BIN "$LOG" next-step 1500
 ```
 
-### 4. Launch with Pi + Subzero
+### 4. Install Directly in Pi (Recommended — macOS & Linux)
 
-Load the Pi extension in your target project repository (pointing `EGG_MIND_BIN` to the compiled `egg_mind` binary):
+Install from the clean `pi` deployment branch:
+
+```bash
+pi install git:github.com/farhoud/egg-mind@pi
+```
+
+`postinstall` automatically compiles the native `egg_mind` binary (`bin/egg_mind-<platform>-<arch>`) with Rust `cargo` for your OS/architecture. Inside Pi, run `/egg setup` to print exact `subzero.yaml` paths for your machine, `/egg seed` to design a task, and `/egg start` to launch it.
+
+To rebuild and publish the `pi` deployment branch from `main`:
+
+```bash
+npm run release:pi:publish
+```
+
+Or load the extension directly from a local checkout:
 
 ```bash
 EGG_MIND_BIN=/path/to/egg-mind/target/release/egg_mind \
