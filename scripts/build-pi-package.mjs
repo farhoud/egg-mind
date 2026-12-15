@@ -42,6 +42,7 @@ copyRel('extensions/pi/index.mjs');
 copyRel('extensions/pi/lib');
 copyRel('extensions/pi/examples');
 copyRel('extensions/pi/README.md');
+copyRel('docs/USAGE.md');
 
 // 2. Copy all 5 skills (parent skills registered in pi.skills; worker skills ready for subzero.yaml)
 copyRel('skills');
@@ -112,6 +113,10 @@ On install, \`postinstall\` automatically builds the native \`egg_mind\` binary 
 
 - **Registered in Pi automatically (parent session):** \`egg-mind-seed\`, \`egg-mind-coordinator\`
 - **Bundled under \`skills/\` for \`subzero.yaml\` workers:** \`egg-mind-explorer\`, \`egg-mind-builder\`, \`egg-mind-critic\`
+
+## Full Usage Guide
+
+See [\`docs/USAGE.md\`](./docs/USAGE.md) for complete setup, Developer & Data Science recipes, snapshot decoding, and troubleshooting.
 `;
 writeFileSync(path.join(OUT, 'README.md'), deployReadme, 'utf8');
 

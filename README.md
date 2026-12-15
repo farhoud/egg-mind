@@ -54,6 +54,7 @@ egg-mind/
 │       │   └── prompts.mjs       # Role-aware cache-stable invariant prompt builder
 │       └── test.mjs              # 10-suite Node integration test suite for the Pi extension
 └── docs/
+    ├── USAGE.md                  # Practical end-to-end guide for Developers & Data Scientists (install, /egg seed|start, recipes, troubleshooting)
     ├── OLOG.md                   # Complete v0.7.0 Ontology + Algebra specification (Planes 1–8)
     ├── ARCHITECTURE.md           # 3-layer engine, Pi extension & swarm topology guide
     ├── CLI_AND_TOOLS.md          # Complete `egg_mind` CLI & Pi tool reference + workflow cheat sheet
@@ -130,6 +131,7 @@ When running multi-agent swarms under **Subzero**, child workers automatically i
 
 | Document | Contents |
 |---|---|
+| **[`docs/USAGE.md`](./docs/USAGE.md)** | Practical end-to-end **Usage Guide** for developers & data scientists: installation (`pi install ...@pi`), `/egg setup`, `/egg seed` → `/egg start`, SE & Plane-8 DS recipes, reading snapshots, and troubleshooting. |
 | **[`docs/OLOG.md`](./docs/OLOG.md)** | Formal v0.7.0 **Ontology + Algebra** specification: all 11 sorts, typed relations, Planes 1–8 (including Empirical Data-Science & Replicate Algebra) + Cycle Algebra, soundness invariants, stratified fixed-point schedule, and congruence-closure walkthrough. |
 | **[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)** | How the **Rust + `egglog 3.0.0` Engine**, **Modular Pi Extension**, and **Multi-Agent Swarm Topology** fit together across git worktrees and compaction boundaries. |
 | **[`docs/CLI_AND_TOOLS.md`](./docs/CLI_AND_TOOLS.md)** | Exact reference for every `egg_mind` CLI subcommand, Term DSL syntax, Pi tools, `/egg` command, and an end-to-end swarm workflow cheat sheet. |
