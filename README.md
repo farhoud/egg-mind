@@ -27,3 +27,7 @@ On install, `postinstall` automatically builds the native `egg_mind` binary for 
 
 - **Registered in Pi automatically (parent session):** `egg-mind-seed`, `egg-mind-coordinator`
 - **Bundled under `skills/` for `subzero.yaml` workers:** `egg-mind-explorer`, `egg-mind-builder`, `egg-mind-critic`
+
+## Full Usage Guide
+
+See [`docs/USAGE.md`](./docs/USAGE.md) for complete setup, Developer & Data Science recipes, snapshot decoding, and troubleshooting.
