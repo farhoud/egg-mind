@@ -10,9 +10,10 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
 ## Rules
 
 - **Strictly read-only on source code.** Never edit project source files and never call `egg_verify`.
+- **HARD Branch-Isolation Rule:** **NEVER** check out, diff, read, or run tests on sibling git branches, tags, worktrees, or comparison runs (e.g. `run-vanilla`, `solution`, other branches). Strictly inspect ONLY the current checked-out `HEAD` and workspace files!
 - **Inspect existing memory first.** Call `egg_interfaces()` and `egg_inspect()` (or `egg_next_step()`) as needed to align with active specs, proven contracts, and SLA bounds.
 - **Write a concise report under `.agents/reports/<topic>.md`** covering observed facts, candidate architectures, concrete trade-offs, failure modes, and measurable hypotheses.
-- **Register the report with `egg_submit`** using `kind: "report"` and `topic`:
+- **Register the report with `egg_submit`** using `kind: "report"` and `topic` (**NEVER set `implements` on an exploration report**):
   ```jsonc
   egg_submit({
     id: "rep_<topic>_r1",
@@ -22,7 +23,7 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
     files: [".agents/reports/<topic>.md"]
   })
   ```
-  Tagging `topic` allows an independent critic's `pass_critic` to auto-close `Explore(<topic>)`. Only pass `uses` on `egg_submit` for registered `egg-mind` artifact IDs (e.g. `uses: ["prior_art_id"]`), **never** repo file paths like `"SEED_IDEA.md"`.
+  `kind: "report"` + `topic: "<topic>"` closes `Explore(<topic>)` cleanly via `TagExploreArtifact` once an independent critic calls `pass_critic`. **Never pass `implements`** on an exploration report — downstream specs are inactive during exploration and binding `implements` triggers `[inactive-spec-submit]`. Only pass `uses` on `egg_submit` for registered `egg-mind` artifact IDs (e.g. `uses: ["prior_art_id"]`), **never** repo file paths like `"SEED_IDEA.md"`.
 - **Record concrete design hypotheses** via `egg_observe`:
   ```jsonc
   egg_observe({

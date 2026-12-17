@@ -1876,6 +1876,40 @@ impl EggMind {
             .map(|(old_a, new_a, _)| (new_a.clone(), old_a.clone()))
             .collect();
 
+        // v0.7.1: Build non-breaking supersede successor map (old_art -> latest valid non-retracted replacement)
+        let mut nb_direct: HashMap<&str, &str> = HashMap::new();
+        let mut breaking_superseded: HashSet<&str> = HashSet::new();
+        for (old_a, new_a, breaking) in &self.base.supersedes {
+            if *breaking {
+                breaking_superseded.insert(old_a.as_str());
+                nb_direct.remove(old_a.as_str());
+            } else if !breaking_superseded.contains(old_a.as_str()) {
+                nb_direct.insert(old_a.as_str(), new_a.as_str());
+            }
+        }
+        let mut non_breaking_successor: HashMap<String, String> = HashMap::new();
+        for &start in nb_direct.keys() {
+            let mut cur = start;
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(cur);
+            let mut cycle = false;
+            while let Some(&next) = nb_direct.get(cur) {
+                if !visited.insert(next) {
+                    cycle = true;
+                    break;
+                }
+                cur = next;
+            }
+            if !cycle
+                && cur != start
+                && self.base.artifacts.contains_key(cur)
+                && !self.retracted_artifacts.contains_key(cur)
+                && !breaking_superseded.contains(cur)
+            {
+                non_breaking_successor.insert(start.to_string(), cur.to_string());
+            }
+        }
+
         let mut art_facets: HashMap<String, HashSet<String>> = HashMap::new();
         for id in self.base.artifacts.keys() {
             art_facets.entry(id.clone()).or_default().insert("*".into());
@@ -1967,8 +2001,33 @@ impl EggMind {
                 for (parent_id, facet) in &rec.uses {
                     let pv = fs.add("ArtId", parent_id.as_str())?;
                     assert_rel(&mut fs, "uses", (av, pv, facet.as_str()))?;
-                    if !revision_pairs.contains(&(rec.id.clone(), parent_id.clone())) {
-                        assert_rel(&mut fs, "dep-uses", (av, pv, facet.as_str()))?;
+                    let is_same_spec_revision = rec.implements.is_some()
+                        && self
+                            .base
+                            .artifacts
+                            .get(parent_id)
+                            .and_then(|p| p.implements.as_ref())
+                            == rec.implements.as_ref();
+                    if !revision_pairs.contains(&(rec.id.clone(), parent_id.clone()))
+                        && !is_same_spec_revision
+                    {
+                        let parent_flawed_on_facet = self
+                            .base
+                            .flaws
+                            .iter()
+                            .any(|(a, f, _)| a == parent_id && (f == "*" || f == facet));
+                        if !parent_flawed_on_facet {
+                            if let Some(rep) = non_breaking_successor.get(parent_id) {
+                                if rep != &rec.id {
+                                    let rpv = fs.add("ArtId", rep.as_str())?;
+                                    assert_rel(&mut fs, "dep-uses", (av, rpv, facet.as_str()))?;
+                                }
+                            } else {
+                                assert_rel(&mut fs, "dep-uses", (av, pv, facet.as_str()))?;
+                            }
+                        } else {
+                            assert_rel(&mut fs, "dep-uses", (av, pv, facet.as_str()))?;
+                        }
                     }
                 }
             }
@@ -6992,6 +7051,396 @@ mod v63_tests {
         assert!(
             rendered.contains("## Proven Interfaces") && rendered.contains("build_router"),
             "Proven Interfaces must remain visible within 1500-char budget:\n{rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v71_tests {
+    use super::*;
+    use crate::base::UnifiedArtifact;
+
+    fn spec(name: &str) -> TermExpr {
+        TermExpr::SpecAtom(name.to_string())
+    }
+
+    fn schema(name: &str) -> TyExpr {
+        TyExpr::Schema(name.to_string())
+    }
+
+    fn reg_art(
+        mem: &mut EggMind,
+        id: &str,
+        author: &str,
+        dom: Option<TyExpr>,
+        cod: Option<TyExpr>,
+        implements: Option<TermExpr>,
+        uses: Vec<(&str, &str)>,
+    ) {
+        mem.apply(
+            UnifiedEvent::RegisterArtifact {
+                record: UnifiedArtifact {
+                    id: id.to_string(),
+                    author: author.to_string(),
+                    content_sha: format!("sha-{id}"),
+                    dom,
+                    cod,
+                    implements,
+                    uses: uses
+                        .into_iter()
+                        .map(|(p, f)| (p.to_string(), f.to_string()))
+                        .collect(),
+                    perf_metrics: vec![],
+                },
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn prove_art(mem: &mut EggMind, id: &str, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Mech,
+                actor: "ci".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::RecordCheckPass {
+                art_id: id.to_string(),
+                kind: CheckKind::Critic,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    fn record_perf(mem: &mut EggMind, art_id: &str, metric: &str, lo: f64, hi: f64, harness: &str) {
+        mem.apply(
+            UnifiedEvent::RecordEvalPerf {
+                art_id: art_id.to_string(),
+                metric: metric.to_string(),
+                lo,
+                hi,
+                actor: "critic-ind".to_string(),
+                harness_art: harness.to_string(),
+            }
+            .into(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v71_retract_prior_same_spec_revision_does_not_taint_new_revision_or_dependents() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "ci_harness", "qa", None, None, None, vec![]);
+        for (name, dom, cod) in [
+            ("harness_spec", TyExpr::Unit, schema("EvalEnv")),
+            ("child_spec", schema("EvalEnv"), schema("Out")),
+            ("other_spec", TyExpr::Unit, schema("Mid")),
+            ("other_child_spec", schema("Mid"), schema("Out")),
+        ] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: name.into(),
+                    dom,
+                    cod,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+
+        // Same-spec revision WITHOUT an explicit SupersedeArtifact:
+        // h_r1 -> h_r2 (both implement SpecAtom("harness_spec")), child uses h_r2.
+        reg_art(
+            &mut mem,
+            "h_r1",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("EvalEnv")),
+            Some(spec("harness_spec")),
+            vec![],
+        );
+        reg_art(
+            &mut mem,
+            "h_r2",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("EvalEnv")),
+            Some(spec("harness_spec")),
+            vec![("h_r1", "*")],
+        );
+        prove_art(&mut mem, "h_r2", "ci_harness");
+
+        reg_art(
+            &mut mem,
+            "child",
+            "builder2",
+            Some(schema("EvalEnv")),
+            Some(schema("Out")),
+            Some(spec("child_spec")),
+            vec![("h_r2", "*")],
+        );
+        prove_art(&mut mem, "child", "ci_harness");
+
+        // Cross-spec dependency with NO replacement: other_child uses other_r1
+        reg_art(
+            &mut mem,
+            "other_r1",
+            "builder3",
+            Some(TyExpr::Unit),
+            Some(schema("Mid")),
+            Some(spec("other_spec")),
+            vec![],
+        );
+        prove_art(&mut mem, "other_r1", "ci_harness");
+        reg_art(
+            &mut mem,
+            "other_child",
+            "builder4",
+            Some(schema("Mid")),
+            Some(schema("Out")),
+            Some(spec("other_child_spec")),
+            vec![("other_r1", "*")],
+        );
+        prove_art(&mut mem, "other_child", "ci_harness");
+
+        // Retract h_r1: h_r1 is tainted, but h_r2 (same-spec revision) and child stay Proven & untainted!
+        mem.apply(EggEvent::RetractArtifact {
+            art_id: "h_r1".into(),
+            reason: "obsolete r1".into(),
+        })
+        .unwrap();
+
+        // Retract other_r1 (different spec from other_child, no non-breaking replacement):
+        // MUST still taint other_child!
+        mem.apply(EggEvent::RetractArtifact {
+            art_id: "other_r1".into(),
+            reason: "broken cross-spec dependency".into(),
+        })
+        .unwrap();
+
+        let snap = mem.tick().unwrap();
+        assert!(snap.tainted_all.contains("h_r1"));
+        assert!(
+            !snap.tainted_all.contains("h_r2"),
+            "same-spec revision h_r2 must NOT be tainted by retracting h_r1: {:?}",
+            snap.tainted_all
+        );
+        assert!(
+            !snap.tainted_all.contains("child"),
+            "downstream child of h_r2 must NOT be tainted by retracting h_r1: {:?}",
+            snap.tainted_all
+        );
+        assert_eq!(snap.artifact_statuses.get("h_r2"), Some(&2));
+        assert_eq!(snap.artifact_statuses.get("child"), Some(&2));
+
+        // Cross-spec retract with no replacement STILL taints dependents
+        assert!(snap.tainted_all.contains("other_r1"));
+        assert!(
+            snap.tainted_all.contains("other_child"),
+            "cross-spec dependent other_child must STILL be tainted when other_r1 is retracted without replacement: {:?}",
+            snap.tainted_all
+        );
+        assert_eq!(snap.artifact_statuses.get("other_child"), Some(&0));
+    }
+
+    #[test]
+    fn v71_non_breaking_supersede_rebinds_dep_uses_against_retracted_predecessor() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "ci_harness", "qa", None, None, None, vec![]);
+        for (name, dom, cod) in [
+            ("dep_spec", TyExpr::Unit, schema("Mid")),
+            ("child_spec", schema("Mid"), schema("Out")),
+        ] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: name.into(),
+                    dom,
+                    cod,
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+
+        reg_art(
+            &mut mem,
+            "a_r1",
+            "b1",
+            Some(TyExpr::Unit),
+            Some(schema("Mid")),
+            Some(spec("dep_spec")),
+            vec![],
+        );
+        reg_art(
+            &mut mem,
+            "a_r2",
+            "b1",
+            Some(TyExpr::Unit),
+            Some(schema("Mid")),
+            Some(spec("dep_spec")),
+            vec![("a_r1", "*")],
+        );
+        mem.apply(
+            UnifiedEvent::SupersedeArtifact {
+                old_art: "a_r1".into(),
+                new_art: "a_r2".into(),
+                breaking: false,
+            }
+            .into(),
+        )
+        .unwrap();
+        prove_art(&mut mem, "a_r2", "ci_harness");
+
+        // child was registered referencing a_r1 (different spec from dep_spec)
+        reg_art(
+            &mut mem,
+            "child",
+            "b2",
+            Some(schema("Mid")),
+            Some(schema("Out")),
+            Some(spec("child_spec")),
+            vec![("a_r1", "*")],
+        );
+        prove_art(&mut mem, "child", "ci_harness");
+
+        // Retract a_r1 -> dep-uses rebinds to non-breaking successor a_r2, so child stays untainted & Proven!
+        mem.apply(EggEvent::RetractArtifact {
+            art_id: "a_r1".into(),
+            reason: "retracted after non-breaking replacement".into(),
+        })
+        .unwrap();
+
+        let s1 = mem.tick().unwrap();
+        assert!(s1.tainted_all.contains("a_r1"));
+        assert!(!s1.tainted_all.contains("a_r2"));
+        assert!(
+            !s1.tainted_all.contains("child"),
+            "child must stay untainted via non-breaking successor a_r2: {:?}",
+            s1.tainted_all
+        );
+        assert!(
+            !s1.stale_artifacts.contains("child"),
+            "child must stay non-stale when rebound to fresh a_r2: {:?}",
+            s1.stale_artifacts
+        );
+        assert_eq!(s1.artifact_statuses.get("child"), Some(&2));
+
+        // Now FlagFlaw on the live successor a_r2 -> MUST propagate taint to child via rebound dep-uses!
+        mem.apply(
+            UnifiedEvent::FlagFlaw {
+                art_id: "a_r2".into(),
+                facet: "*".into(),
+                reason: "regression in a_r2".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        let s2 = mem.tick().unwrap();
+        assert!(s2.tainted_all.contains("a_r2"));
+        assert!(
+            s2.tainted_all.contains("child"),
+            "FlagFlaw(a_r2) must taint child via rebound dep-uses: {:?}",
+            s2.tainted_all
+        );
+        assert_eq!(s2.artifact_statuses.get("child"), Some(&0));
+    }
+
+    #[test]
+    fn v71_set_sla_replaces_prior_bounds_per_metric() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "ci_harness", "qa", None, None, None, vec![]);
+        mem.apply(
+            UnifiedEvent::DefineSpec {
+                name: "s1".into(),
+                dom: TyExpr::Unit,
+                cod: schema("Out"),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "runtime_s".into(),
+                min_lo: 0.0,
+                max_hi: 100.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "tests_passed".into(),
+                min_lo: 10.0,
+                max_hi: 1_000_000_000.0,
+            }
+            .into(),
+        )
+        .unwrap();
+        // Tighten runtime_s SLA: must update in place (preserving insertion order), never stack!
+        mem.apply(
+            UnifiedEvent::SetSla {
+                metric: "runtime_s".into(),
+                min_lo: 0.0,
+                max_hi: 50.0,
+            }
+            .into(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            mem.base.slas,
+            vec![
+                ("runtime_s".to_string(), 0.0, 50.0),
+                ("tests_passed".to_string(), 10.0, 1_000_000_000.0),
+            ],
+            "SetSla must update existing metric bounds in place without stacking"
+        );
+
+        // Verify engine evaluates ONLY the latest bound [0, 50]: a value of 60 must fail, not also pass old [0, 100]!
+        reg_art(
+            &mut mem,
+            "art_1",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("Out")),
+            Some(spec("s1")),
+            vec![],
+        );
+        prove_art(&mut mem, "art_1", "ci_harness");
+        record_perf(&mut mem, "art_1", "runtime_s", 60.0, 60.0, "ci_harness");
+        record_perf(&mut mem, "art_1", "tests_passed", 20.0, 20.0, "ci_harness");
+
+        let snap = mem.tick().unwrap();
+        assert!(
+            !snap
+                .perf_slas_achieved
+                .iter()
+                .any(|(m, _, _, a)| m == "runtime_s" && a == "art_1"),
+            "old runtime_s [0..100] SLA must not survive replacement: {:?}",
+            snap.perf_slas_achieved
+        );
+        assert!(
+            snap.perf_slas_failed
+                .iter()
+                .any(|(m, _, _, a, _, _)| m == "runtime_s" && a == "art_1"),
+            "new runtime_s [0..50] SLA must flag 60.0 as failed: {:?}",
+            snap.perf_slas_failed
+        );
+        assert_eq!(
+            snap.unmet_slas,
+            vec![("runtime_s".to_string(), 0.0, 50.0)],
+            "unmet_slas must contain single deduplicated runtime_s [0..50]"
         );
     }
 }

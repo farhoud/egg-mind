@@ -1,15 +1,16 @@
 ---
 name: egg-mind-coordinator
-description: Orchestrate egg-mind v0.7.0 algebraic memory and subzero swarms (explorer, builder, critic) with staged leaves, Oracle Feasibility Gate, Plane-8 DS/ML replicate & compute-pool algebra, base worktree handoffs, and wait_for any fan-out.
+description: Orchestrate egg-mind v0.7.1 algebraic memory and subzero swarms (explorer, builder, critic) across Build-to-Spec DAGs and Bakeoff/DS-ML workflows with staged leaves, Oracle Feasibility Gate, Plane-8 replicate & compute-pool algebra, strict branch isolation, base worktree handoffs, and wait_for any fan-out.
 ---
 
 # Egg-Mind Swarm Coordinator
 
-Orchestrate research, staged leaf builds, independent audits, empirical ML runs, and choice settlement using `egg-mind` v0.7.0 and `subzero`.
+Orchestrate research, staged leaf builds, independent audits, empirical ML runs, and choice settlement using `egg-mind` v0.7.1 and `subzero`.
 
 ## Core Invariants
 
 - **Never edit project source code solo.** Delegate research to `explorer`, code to `builder`, and independent verification/benchmarks to `critic`.
+- **HARD Branch-Isolation Rule:** **NEVER** check out, diff, read, or run tests on sibling git branches, tags, worktrees, or comparison runs (e.g. `run-vanilla`, `solution`, other branches). Strictly inspect ONLY the current checked-out `HEAD`, workspace files, and your own active `subzero/<task_id>` worker branches — and enforce this rule in every worker brief.
 - **Inspect state through tools, never raw files.** Call `egg_next_step()` for the compact frontier + lease handles snapshot and `egg_inspect()` for rejections, SLAs, and artifacts — never read `.egg-memory/` raw JSONL or sidecars directly.
 - **Write self-contained worker briefs.** Children cannot see coordinator chat; include exact spec names, `dom -> cod` contracts, relative worktree paths, upstream artifact IDs, and clear done criteria.
 
@@ -27,16 +28,21 @@ egg_init({
 ```
 
 ### 2. Plan Workflow & Parallel Exploration (`egg_plan_workflow`)
-Compile an ordered `steps` pipeline (`parallel_explore` / `explore` -> `resolve_hyp` / `best_of` -> `want_dep` / `refine` / `gate`):
+Pick the workflow shape that matches the task before compiling `steps`:
+- **Build-to-Spec DAG** *(implementing a closed specification / API against an existing test suite, refactor, migration, or feature PR — e.g. Commit0 libraries)*: use a **lean staged linear/parallel DAG** (`parallel_explore` -> `refine` / `require` leaves, decomposed with `egg_decompose` if needed -> final `require` integration). **Do NOT force an unnecessary `best_of` bakeoff** on closed-spec tasks unless the user explicitly asked to benchmark competing implementations!
+- **Bakeoff / Optimization / ML Research Mode** *(open-ended architecture, routing/latency/speedup optimization, ML model/feature search)*: compile `parallel_explore` / `explore` -> `resolve_hyp` / `best_of` (2–3 genuinely distinct contenders) -> `want_dep` / `refine` / `gate`.
+
+For exploration steps:
 - Lease each explore handle (`egg_lease({ action: "assign", worker_id, target: "explore:<topic>" })`) and fan out `explorer` workers in parallel.
-- Explorers write concise reports under `.agents/reports/` and submit with `kind: "report"` and `topic: "<topic>"`.
+- Explorers write concise reports under `.agents/reports/` and submit with `kind: "report"` and `topic: "<topic>"` (**never** set `implements` on exploration reports).
 - Independent `critic` approval (`egg_verify({ action: "pass_critic", art_id })`) auto-closes `Explore(<topic>)`.
 
-### 3. Register Staged Contenders (`egg_add_contender`)
-Decompose every `best_of` contender into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf):
-- Put shared test harnesses and fixtures in `shared_deps` (e.g. `shared_deps: ["mock_fleet"]`) so congruence closure proves them once across all contenders.
-- Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric; for stochastic DS/ML runs, add `min_seeds` & `max_spread` checks).
-- If a leaf proves oversized mid-run (`> 400 LOC` or `> 4` files), split it cleanly via `egg_decompose` before building.
+### 3. Register Staged Leaves / Contenders (`egg_decompose` or `egg_add_contender`)
+- **In Build-to-Spec Mode:** Decompose coarse specs into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf) via `egg_decompose`, verify each leaf independently, and merge proven worktrees into `main` in dependency order.
+- **In Bakeoff Mode:** Decompose every `best_of` contender via `egg_add_contender` (pass EITHER `stages` OR `term`, never both) into small staged leaves (`<= 250 LOC`, `<= 3` files per leaf):
+  - Put shared test harnesses and fixtures in `shared_deps` (e.g. `shared_deps: ["mock_fleet"]`) so congruence closure proves them once across all contenders.
+  - Provide typed `stages: [{name, dom, cod}]` plus hard `sla_checks: [{metric, op, value}]` (use `op: "le"` (`<=`) for inclusive upper bounds such as `timeout_rate_pct <= 0.0`; never use strict `lt` `< 0.0` on a non-negative metric; for stochastic DS/ML runs, add `min_seeds` & `max_spread` checks).
+  - If a leaf proves oversized mid-run (`> 400 LOC` or `> 4` files), split it cleanly via `egg_decompose` before building.
 
 ```jsonc
 egg_add_contender({
@@ -70,7 +76,7 @@ Before trusting benchmark numbers from any synthetic harness (`kind: "harness"`)
 - **Disqualify flawed contenders:** Call `egg_close({ action: "cap_branch", target: "contender:<choice>:<approach>" })` (and `egg_observe({ action: "flag_flaw", ... })` when tainting an artifact or metric facet).
 - **Retract accidental bad submissions:** Use `egg_observe({ action: "retract", art_id, reason })` to clear `[sig-mismatch]` hazards cleanly and restore the leaf handle.
 - **Settle choices:** Once contenders are audited and scored via `eval_perf`, call `egg_close({ action: "close_choice", choice: "<choice>" })` to bind the winning slot.
-- **Merge winning branches & clean up:** Merge proven `subzero/<task_id>` branches cleanly with `git merge --no-ff`, then remove merged worktrees with `subzero_discard({ task: "<task_id>" })`.
+- **Merge winning branches & clean up ALL finished/capped worktrees:** Merge proven `subzero/<task_id>` branches cleanly with `git merge --no-ff`, and **always discard every finished, merged, superseded, or capped worktree** with `subzero_discard({ task: "<task_id>" })` before finishing (unless the user explicitly asked to keep them).
 - **Integrate `want_dep`:** Dispatch a builder to integrate the downstream `want_dep` target against the winning slot, verify with `critic`, then close the HTN (`egg_close({ action: "close_htn", htn_id })`).
 - **Pivot to a new cycle:** Use `egg_plan_workflow({ plan_id: "cycle_2", supersedes_plan_id: "cycle_1", steps: [...] })` to prune prior-cycle handles cleanly.
 

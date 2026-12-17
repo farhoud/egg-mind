@@ -1455,7 +1455,7 @@ async function testQFleetReplayHandlesZeroStarvation() {
 // ============================================================================
 async function testV061Fixes() {
   const pkg = JSON.parse(readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.7.0', 'package.json version must be 0.7.0');
+  assert.equal(pkg.version, '0.7.1', 'package.json version must be 0.7.1');
   assert.deepEqual(pkg.pi, { extensions: ['./index.mjs'], skills: ['../../skills'] });
 
   const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v061-'));
@@ -2983,6 +2983,214 @@ async function testV070Plane8EmpiricalDS() {
   console.log('PASS [Suite 10]: v0.7.0 Plane 8 (DeclareMetric Gold/Proxy, [proxy-choice-metric], eval_replicate + MinSeeds/MaxSpread, ResolveHyp refutation -> Done, AcquireResource [resource-contention], RecordEvidence lineage & effective_n)');
 }
 
+// ============================================================================
+// Suite 11: v0.7.1 Fixes (Explorer report implements guard, same-spec uses
+//           auto-supersede, actionable error hints, in-place set_sla update)
+// ============================================================================
+async function testV071Fixes() {
+  const projectRoot = mkdtempSync(path.join(os.tmpdir(), 'egg-mind-pi-v071-'));
+
+  try {
+    const { pi, tools } = makeMockPi();
+    const ctx = { cwd: projectRoot, hasUI: false };
+    pi._handlers.get('session_start')?.({}, ctx);
+
+    const stateFile = path.join(projectRoot, '.egg-memory', 'state.jsonl');
+    const readEvents = () =>
+      readFileSync(stateFile, 'utf8')
+        .split('\n')
+        .filter((l) => l.trim())
+        .map((l) => {
+          const parsed = JSON.parse(l);
+          return parsed?.event === 'V4' ? parsed.inner : parsed;
+        });
+
+    // 1. Initialize with downstream specs and initial SLA `tests_passed >= 100`
+    await call(tools, ctx, 'egg_init', {
+      root_idea: 'commit0_lib',
+      specs: [
+        { name: 'dep', dom: 'Unit', cod: 'DepEnv' },
+        { name: 'h', dom: 'DepEnv', cod: 'HarnessEnv' },
+        { name: 'downstream', dom: 'Unit', cod: 'VerifiedLib' },
+      ],
+      slas: [{ metric: 'tests_passed', min_lo: 100, max_hi: 1000 }],
+    });
+
+    await call(tools, ctx, 'egg_plan_workflow', {
+      steps: [
+        { kind: 'parallel_explore', topics: ['eda', 'eda2'] },
+        { kind: 'refine', term: 'spec:dep' },
+        { kind: 'refine', term: 'spec:h' },
+        { kind: 'refine', term: 'spec:downstream' },
+      ],
+    });
+
+    // 2. Explorer submits report with BOTH `topic` (and `explore_topic`) AND downstream `implements`:
+    //    MUST omit `implements`, emit clear note, and produce ZERO `[inactive-spec-submit]` proto-errors!
+    const repOut1 = await call(tools, ctx, 'egg_submit', {
+      id: 'rep_eda_r1',
+      author: 'explorer',
+      kind: 'report',
+      topic: 'eda',
+      implements: 'spec:downstream',
+      content_sha: '.agents/reports/eda.md',
+    });
+    assert.match(
+      repOut1,
+      /Note: exploration reports close Explore\(eda\) via TagExploreArtifact and do not bind to downstream 'implements' specs — omitted 'implements' to prevent \[inactive-spec-submit\]\./,
+      'explorer report submit must include exact omission note'
+    );
+    const repSnap1 = repOut1.split('\n\n').slice(1).join('\n\n');
+    assert.doesNotMatch(repSnap1, /inactive-spec-submit|PROTO-ERRORS/i, 'omitting implements on explore report must prevent [inactive-spec-submit]');
+
+    const repOut2 = await call(tools, ctx, 'egg_submit', {
+      id: 'rep_eda2_r1',
+      author: 'explorer',
+      kind: 'report',
+      explore_topic: 'eda2',
+      implements: 'spec:downstream',
+      content_sha: '.agents/reports/eda2.md',
+    });
+    assert.match(
+      repOut2,
+      /Note: exploration reports close Explore\(eda2\) via TagExploreArtifact and do not bind to downstream 'implements' specs — omitted 'implements' to prevent \[inactive-spec-submit\]\./
+    );
+    const repSnap2 = repOut2.split('\n\n').slice(1).join('\n\n');
+    assert.doesNotMatch(repSnap2, /inactive-spec-submit|PROTO-ERRORS/i);
+
+    const repEv1 = readEvents().find((e) => e.event === 'RegisterArtifact' && e.record?.id === 'rep_eda_r1');
+    assert.ok(repEv1, 'rep_eda_r1 must be registered');
+    assert.equal(repEv1.record.implements, null, 'rep_eda_r1 implements must be omitted (null)');
+    const tagEv1 = readEvents().find((e) => e.event === 'TagExploreArtifact' && e.art_id === 'rep_eda_r1' && e.topic === 'eda');
+    assert.ok(tagEv1, 'TagExploreArtifact must still be emitted for eda');
+
+    // Critic closes both exploration topics cleanly -> unlocks spec:dep
+    await call(tools, ctx, 'egg_verify', { action: 'pass_critic', art_id: 'rep_eda_r1', actor: 'critic' });
+    const afterExplore = await call(tools, ctx, 'egg_verify', { action: 'pass_critic', art_id: 'rep_eda2_r1', actor: 'critic' });
+    assert.doesNotMatch(afterExplore, /inactive-spec-submit/i);
+    assert.doesNotMatch(afterExplore, /^- explore\s+:/m, 'both explore topics must close cleanly');
+
+    // 3. Actionable error hints:
+    //    3a. `egg_add_contender` rejecting BOTH `term` and `stages`
+    const bothErr = await callExpectError(tools, ctx, 'egg_add_contender', {
+      choice: 'dummy_choice',
+      approach_id: 'bad_both',
+      term: 'spec:downstream',
+      stages: [{ name: 'st_1', dom: 'Unit', cod: 'VerifiedLib' }],
+      sla_checks: [{ metric: 'tests_passed', op: 'ge', value: 1 }],
+    });
+    assert.match(
+      bothErr,
+      /Pass EITHER 'stages' \(recommended for decomposed contenders\) OR 'term' \(monolithic\), not both\./,
+      'egg_add_contender must reject term + stages with actionable hint'
+    );
+
+    //    3b. `egg_submit` rejecting string `exports` with concrete example
+    const badExportsErr = await callExpectError(tools, ctx, 'egg_submit', {
+      id: 'bad_exports_r1',
+      author: 'builder',
+      implements: 'spec:dep',
+      exports: ['foo'],
+    });
+    assert.match(
+      badExportsErr,
+      /exports must be an array of \{ file, symbols, signature\? \} objects, e\.g\. \[\{ file: "src\/ops\.py", symbols: \["mul", "add"\] \}\]/,
+      'egg_submit must reject string exports with explicit example'
+    );
+
+    // 4. Same-spec revision `uses` auto-upgrade:
+    //    Prove `dep_r1`, submit `h_r1` (spec:h), then submit `h_r2` (spec:h) with `uses: ['h_r1', 'dep_r1']`.
+    //    `h_r1` MUST be stripped from `uses` and auto-linked via non-breaking SupersedeArtifact(h_r1 -> h_r2);
+    //    retracting `h_r1` MUST NOT taint `h_r2`!
+    await call(tools, ctx, 'egg_submit', {
+      id: 'dep_r1',
+      author: 'builder',
+      implements: 'spec:dep',
+      exports: [{ file: 'src/dep.py', symbols: ['init_dep'] }],
+    });
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'dep_r1', actor: 'critic' });
+
+    await call(tools, ctx, 'egg_submit', {
+      id: 'h_r1',
+      author: 'builder',
+      implements: 'spec:h',
+      uses: ['dep_r1'],
+      exports: [{ file: 'src/h.py', symbols: ['run_h_v1'] }],
+    });
+
+    const hR2Out = await call(tools, ctx, 'egg_submit', {
+      id: 'h_r2',
+      author: 'builder',
+      implements: 'spec:h',
+      uses: ['h_r1', 'dep_r1'],
+      exports: [{ file: 'src/h.py', symbols: ['run_h_v2'] }],
+    });
+    assert.match(hR2Out, /non-breaking supersede instead of runtime 'uses'/i, 'h_r2 must report auto-upgrade to non-breaking supersede');
+
+    const eventsAfterHR2 = readEvents();
+    const hR2Reg = eventsAfterHR2.find((e) => e.event === 'RegisterArtifact' && e.record?.id === 'h_r2');
+    assert.ok(hR2Reg, 'h_r2 must be registered');
+    assert.deepEqual(
+      hR2Reg.record.uses,
+      [['dep_r1', '*']],
+      'same-spec parent h_r1 must be stripped from runtime uses while keeping upstream dep_r1'
+    );
+    const autoSupEv = eventsAfterHR2.find(
+      (e) => e.event === 'SupersedeArtifact' && e.old_art === 'h_r1' && e.new_art === 'h_r2' && e.breaking === false
+    );
+    assert.ok(autoSupEv, 'non-breaking SupersedeArtifact(h_r1 -> h_r2) must be emitted atomically');
+
+    await call(tools, ctx, 'egg_verify', { action: 'pass_both', art_id: 'h_r2', actor: 'critic' });
+
+    // Retract h_r1 -> h_r2 MUST NOT be tainted and downstream MUST stay unlocked!
+    const afterRetract = await call(tools, ctx, 'egg_observe', {
+      action: 'retract',
+      art_id: 'h_r1',
+      reason: 'superseded by h_r2',
+    });
+    assert.doesNotMatch(afterRetract, /taint|flaw|h_r2.*fail/i, 'retracting h_r1 must NOT taint h_r2');
+    assert.match(afterRetract, /downstream/, 'spec:h remains proven via h_r2 so spec:downstream stays active');
+
+    // 5. Re-calling `egg_plan({ action: 'set_sla', metric, min_lo, max_hi })` updates SLA in place
+    //    instead of stacking duplicates (verified via Rust `tick`!).
+    const afterUpdateSla = await call(tools, ctx, 'egg_plan', {
+      action: 'set_sla',
+      metric: 'tests_passed',
+      min_lo: 50,
+      max_hi: 1000,
+    });
+    assert.match(afterUpdateSla, /`tests_passed` \[50\.\.1000\]/, 'updated SLA [50..1000] must be active');
+    assert.doesNotMatch(afterUpdateSla, /\[100\.\.1000\]/, 'old SLA [100..1000] must be replaced in place, not stacked');
+
+    await call(tools, ctx, 'egg_submit', {
+      id: 'downstream_r1',
+      author: 'builder',
+      implements: 'spec:downstream',
+      uses: ['h_r2'],
+    });
+    await call(tools, ctx, 'egg_verify', {
+      action: 'eval_perf',
+      art_id: 'downstream_r1',
+      metric: 'tests_passed',
+      lo: 75,
+      hi: 75,
+      actor: 'critic',
+    });
+    const finalSnap = await call(tools, ctx, 'egg_verify', {
+      action: 'pass_both',
+      art_id: 'downstream_r1',
+      actor: 'critic',
+    });
+    assert.doesNotMatch(finalSnap, /SLA FAIL/i, 'value 75 satisfies updated SLA [50..1000] with zero stale [100..1000] failure');
+    assert.match(finalSnap, /Root status : \*\*Done\*\*/, 'workflow completes cleanly to Done');
+
+    console.log('PASS [Suite 11]: v0.7.1 fixes (explorer report implements guard, same-spec uses auto-supersede, actionable error hints, in-place set_sla update)');
+  } finally {
+    clearSubzeroEnv();
+    rmSync(projectRoot, { recursive: true, force: true });
+  }
+}
+
 await testV4Compatibility();
 await testDivideAndConquer();
 await testValidationAndAndCombinator();
@@ -2993,4 +3201,5 @@ await testV061Fixes();
 await testV062Features();
 await testV063Fixes();
 await testV070Plane8EmpiricalDS();
+await testV071Fixes();
 console.log('ALL EGG-MIND PI EXTENSION TESTS PASSED!');

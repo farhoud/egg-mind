@@ -1,6 +1,6 @@
 # egg-mind Pi Extension (`egg-mind-pi`)
 
-Modular Pi extension backed by the native Rust **`egg_mind`** binary (egglog 3.0, **v0.7.0**) for host-agnostic algebraic e-graph memory, Divide-and-Conquer task decomposition, Plane-8 empirical data-science & replicate algebra, active-cycle lease handles, proven interface maps, and zero-token `subzero` swarm coordination.
+Modular Pi extension backed by the native Rust **`egg_mind`** binary (egglog 3.0, **v0.7.1**) for host-agnostic algebraic e-graph memory, Divide-and-Conquer task decomposition, Plane-8 empirical data-science & replicate algebra, active-cycle lease handles, proven interface maps, and zero-token `subzero` swarm coordination.
 
 ## Architecture
 
@@ -16,7 +16,7 @@ extensions/pi/
 │   ├── global-subzero.yaml    # Global ~/.agents/subzero.yaml example registering `egg-mind`
 │   └── project-subzero.yaml   # Project .agents/subzero.yaml role-separated swarm config (`require_agent: true` + `skills:`)
 ├── package.json               # Pi package manifest exposing `./index.mjs` and `../../skills`
-└── test.mjs                   # 10 self-contained end-to-end integration test suites
+└── test.mjs                   # 11 self-contained end-to-end integration test suites
 ```
 
 ## Binary Resolution
@@ -71,7 +71,7 @@ Then assign role-separated tools and worker skills per agent in `.agents/subzero
 | `egg_add_contender` | Register monolithic or multi-stage Divide-and-Conquer contenders (`shared_deps`, `stages`, `combinator`, `sla_checks` supporting `ge`/`le`/`lt`/`min_seeds`/`max_spread`) |
 | `egg_decompose` | Split any coarse spec into typed leaf stages (`compose` or `and`) mid-run |
 | `egg_plan` | Low-level `define_spec`, `watch`, `set_sla`, `declare_metric` (`Gold \| Proxy \| Diagnostic`, `noise_floor`, `min_sweep_points`), `supersede_plan`, `add_refinement`, `add_candidate` |
-| `egg_submit` | Register immutable artifacts with optional `kind`, `topic`, `exports`, `implements`, `uses`, `perf_metrics` |
+| `egg_submit` | Register immutable artifacts with optional `kind`, `topic`, `exports` (`[{file, symbols, signature?}]`), `implements` (auto-omitted on `kind: "report"` + `topic` to prevent `[inactive-spec-submit]`), `uses` (same-spec revisions auto-upgraded to non-breaking `SupersedeArtifact`), `perf_metrics` |
 | `egg_verify` | Record `pass_mech`, `pass_critic`, `pass_both`, deterministic `eval_perf` (point values accepted: `hi` defaults to `lo`), stochastic multi-seed `eval_replicate` (`value`, `replicate_key`, `run_id`), or compact `reject` (spills >120 chars to `report_path`) + harness `oracle_verified` gate |
 | `egg_observe` | Epistemic updates: `observe_ext`, `assume_commute`, `drop_commute`, `record_evidence` (with optional `(run_id, seed, split_hash)` lineage against pseudo-replication), `flag_flaw`, `supersede`, `retract` |
 | `egg_lease` | Assign or release e-class worker leases using compact handles (`leaf:*`, `explore:*`, `contender:*`, `want_dep:*`, `resolve_hyp:*`) + optional exclusive compute-pool leasing (`resource_pool`, `pool_capacity`, auto-released on `ReleaseWorker` / `subzero:turn-settled`) |
@@ -97,9 +97,9 @@ node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/runner.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/lib/prompts.mjs
 node --check /Users/farhoud/Workspace/egg-mind/extensions/pi/test.mjs
 
-# Run all 10 self-contained Pi test suites
+# Run all 11 self-contained Pi test suites
 npm --prefix /Users/farhoud/Workspace/egg-mind/extensions/pi test
 
-# Run Rust engine & 235/300/440-event replay fixtures (including tests/fixtures/q_fleet_440.jsonl)
+# Run Rust engine & 235/300/440/342-event replay fixtures (including q_fleet_440.jsonl & minitorch_342.jsonl)
 cargo test --release --offline --manifest-path /Users/farhoud/Workspace/egg-mind/Cargo.toml
 ```

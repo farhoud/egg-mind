@@ -8,9 +8,9 @@
 - **Typed Refinement E-Graph & Algebraic Divide-and-Conquer:** Decompose coarse specs into typed `Compose` / `And` / `App` leaf graphs (`DecomposeSpec`). Proving a shared leaf (e.g., `spec:mock_fleet`) upgrades every contender referencing it simultaneously via congruence closure.
 - **Pre-Spawn & Pre-Merge Safety Planes:** Statically catches `slot-mismatch`, `role-violation`, `deadlock`, `unprojectable-branch`, `inactive-goal-lease`, `inactive-spec-submit`, overlapping file hunks (`patch-conflict`), and worktree contract disagreements (`gluing-obstruction`) before workers waste tokens.
 - **Conservative Provenance & Liquid SLAs:** Propagates idempotent `(max, min)` K-semiring provenance (zero noisy-OR correlation inflation), compositional `latency` / `memory` / `throughput` interval bounds, inclusive upper-bound predicates (`Pred::Le`, `<=`), and draft-inclusive performance SLA failure diagnostics.
-- **Plane 8 — Empirical Data-Science & Replicate Algebra (`v0.7.0`):** Distinguishes multi-seed replicate envelope union (`RecordReplicateEval`, `Pred::MinSeeds`, `Pred::MaxSpread`) from deterministic interval intersection (`RecordEvalPerf`), enforces metric roles (`DeclareMetric`: `Gold | Proxy | Diagnostic`, `noise_floor`, `min_sweep_points`) with `[proxy-choice-metric]` proto-errors and noise-floor warnings, supports first-class valid negative/null findings (`UnifiedGoal::ResolveHyp`), exclusive GPU/compute-pool leasing (`AcquireResource`, auto-released on `ReleaseWorker`, `[resource-contention]` proto-error), and `(run_id, seed, split_hash)` evidence lineage with deduplicated `effective_n` in `egg_inspect`.
+- **Plane 8 — Empirical Data-Science & Replicate Algebra (`v0.7.0` / `v0.7.1`):** Distinguishes multi-seed replicate envelope union (`RecordReplicateEval`, `Pred::MinSeeds`, `Pred::MaxSpread`) from deterministic interval intersection (`RecordEvalPerf`), enforces metric roles (`DeclareMetric`: `Gold | Proxy | Diagnostic`, `noise_floor`, `min_sweep_points`) with `[proxy-choice-metric]` proto-errors and noise-floor warnings, supports first-class valid negative/null findings (`UnifiedGoal::ResolveHyp`), exclusive GPU/compute-pool leasing (`AcquireResource`, auto-released on `ReleaseWorker`, `[resource-contention]` proto-error), in-place `SetSla` metric updates, and `(run_id, seed, split_hash)` evidence lineage with deduplicated `effective_n` in `egg_inspect`.
 - **Cycle Algebra & Zero-Starvation Compression:** First-class `SupersedePlan`, `RetractArtifact`, `TagExploreArtifact`, `RegisterInterface` (Proven Interface Map with draft fallback), and fixed-budget `render_compact(1500)` guaranteeing every active hazard bit is rendered with 0% frontier starvation.
-- **Pi + Subzero Multi-Agent Integration:** Modular Pi extension providing 13 ergonomic tools (including `egg_interfaces` with draft fallback and `egg_inspect` with full artifact pass/supersede lineage and `effective_n`), 5 skills (`skills/`, including adaptive multi-turn `egg-mind-seed` for developers & data scientists), conditional cache-stable `before_agent_start` invariant injection, Turn-0 post-compaction state cards, `/egg` (`/egg seed`, `/egg start`, `/egg status`, `/egg init`, `/egg reset`) slash commands, and zero-token `subzero:turn-settled` lease + compute-pool cleanup.
+- **Pi + Subzero Multi-Agent Integration (`v0.7.1`):** Modular Pi extension providing 13 ergonomic tools (including `egg_interfaces` with draft fallback, `egg_inspect` with full artifact pass/supersede lineage and `effective_n`, explorer report `[inactive-spec-submit]` guard, and same-spec revision `uses` auto-upgrade to non-breaking `SupersedeArtifact`), 5 skills (`skills/`, including `Build-to-Spec` vs. `Bakeoff` workflow selection, strict branch isolation, and public API preservation), conditional cache-stable `before_agent_start` invariant injection, Turn-0 post-compaction state cards, `/egg` (`/egg seed`, `/egg start`, `/egg status`, `/egg init`, `/egg reset`) slash commands, and zero-token `subzero:turn-settled` lease + compute-pool cleanup.
 
 ## Repository Layout
 
@@ -20,13 +20,13 @@ egg-mind/
 ├── package.json                  # Root Pi package manifest (exposes extension + 5 skills)
 ├── README.md
 ├── skills/
-│   ├── egg-mind-seed/SKILL.md         # Interactive discovery -> .agents/egg-mind/{seed.md,kickoff.md} (Developer & Data Science v0.7.0)
-│   ├── egg-mind-coordinator/SKILL.md  # Coordinator playbook (staged leaves, Oracle Gate, Plane-8 DS/ML, subzero patterns)
+│   ├── egg-mind-seed/SKILL.md         # Interactive discovery -> .agents/egg-mind/{seed.md,kickoff.md} (Build-to-Spec & Bakeoff/DS v0.7.1)
+│   ├── egg-mind-coordinator/SKILL.md  # Coordinator playbook (Build-to-Spec DAG & Bakeoff, Oracle Gate, Plane-8 DS/ML, branch isolation, subzero patterns)
 │   ├── egg-mind-explorer/SKILL.md     # Read-only explorer worker contract
 │   ├── egg-mind-builder/SKILL.md      # Isolated worktree builder worker contract
 │   └── egg-mind-critic/SKILL.md       # Independent critic & multi-seed replicate evaluator contract
 ├── kernel/
-│   └── egg_mind.egg              # Unified v0.7.0 kernel: Planes 1–8, Plane 7b reachability/inactive, Plane 6c hazards
+│   └── egg_mind.egg              # Unified v0.7.1 kernel: Planes 1–8, Plane 7b reachability/inactive, Plane 6c hazards
 ├── src/
 │   ├── lib.rs                    # Public crate root & re-exports
 │   ├── types.rs                  # Core domain enums, TyExpr, TermExpr, Pred, DSL parser
@@ -38,11 +38,12 @@ egg-mind/
 │   ├── trust_and_refinement.rs   # Planes 1–3: trust/taint, typed refinement e-graph, epistemics & HTN/OpenBestOf
 │   ├── protocol_and_sheaf.rs     # Planes 4–6: protocol/slots, patch/sheaf, K-semiring, liquid SLAs & hazards
 │   ├── divide_conquer.rs         # Plane 7: DecomposeSpec, leaf/integrate frontiers & CostModel
-│   ├── cycles_and_replay.rs      # v6 Cycle Algebra, Plane 7b reachability, budgeted render_compact & 235/300/440-prefix replay
+│   ├── cycles_and_replay.rs      # v6 Cycle Algebra, Plane 7b reachability, budgeted render_compact & 235/300/440/342-prefix replay
 │   └── fixtures/
 │       ├── q_fleet_235.jsonl     # Real 235-event multi-day swarm replay fixture (v5.1)
 │       ├── q_fleet_300.jsonl     # Real 300-event completed swarm replay fixture (v0.6.1)
-│       └── q_fleet_440.jsonl     # Real 440-event multi-contender swarm replay fixture (v0.6.3)
+│       ├── q_fleet_440.jsonl     # Real 440-event multi-contender swarm replay fixture (v0.6.3)
+│       └── minitorch_342.jsonl   # Real 342-event Commit0 MiniTorch swarm replay fixture (v0.7.1)
 ├── extensions/
 │   └── pi/
 │       ├── package.json
@@ -52,7 +53,7 @@ egg-mind/
 │       │   ├── dsl.mjs           # Term/Type/Goal DSL parsing & staged composite validation
 │       │   ├── runner.mjs        # Binary resolution, egg_interfaces (draft fallback), egg_inspect (lineage + effective_n) & compaction cards
 │       │   └── prompts.mjs       # Role-aware cache-stable invariant prompt builder
-│       └── test.mjs              # 10-suite Node integration test suite for the Pi extension
+│       └── test.mjs              # 11-suite Node integration test suite for the Pi extension
 └── docs/
     ├── USAGE.md                  # Practical end-to-end guide for Developers & Data Scientists (install, /egg seed|start, recipes, troubleshooting)
     ├── OLOG.md                   # Complete v0.7.0 Ontology + Algebra specification (Planes 1–8)
@@ -74,10 +75,10 @@ The release binary is written to `./target/release/egg_mind`.
 ### 2. Run All Tests
 
 ```bash
-# Rust engine, algebra, divide-and-conquer, and 235/300/440-prefix replay tests
+# Rust engine, algebra, divide-and-conquer, and 235/300/440/342-event replay tests (including minitorch_342.jsonl)
 cargo test --release --offline
 
-# Pi extension unit & lifecycle tests (10 suites)
+# Pi extension unit & lifecycle tests (11 suites)
 EGG_MIND_BIN=./target/release/egg_mind node extensions/pi/test.mjs
 ```
 

@@ -35,6 +35,11 @@ const Q_FLEET_440_PATH: &str = concat!(
     "/tests/fixtures/q_fleet_440.jsonl"
 );
 
+const MINITORCH_342_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/minitorch_342.jsonl"
+);
+
 fn spec(name: &str) -> TermExpr {
     TermExpr::SpecAtom(name.to_string())
 }
@@ -1424,5 +1429,225 @@ fn replay_q_fleet_440_prefixes_and_pred_le_counterfactual() {
         cf_snap.proto_errors.is_empty(),
         "counterfactual replay must have 0 proto_errors, got {:?}",
         cf_snap.proto_errors
+    );
+}
+
+#[test]
+fn replay_minitorch_342_prefixes_v71_fixes() {
+    let state_path = Path::new(MINITORCH_342_PATH);
+    assert!(
+        state_path.exists(),
+        "portable fixture missing: {MINITORCH_342_PATH}"
+    );
+
+    let loaded = EggMind::load_jsonl(state_path)
+        .expect("load_jsonl must load minitorch_342.jsonl cleanly");
+    assert_eq!(loaded.base.root_idea, "minitorch_commit0");
+
+    let raw = std::fs::read_to_string(state_path).expect("read minitorch_342.jsonl");
+    let events: Vec<EggEvent> = raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(idx, l)| parse_egg_line(l.trim(), idx).expect("parse event"))
+        .collect();
+    assert_eq!(
+        events.len(),
+        342,
+        "expected 342 events in minitorch_342.jsonl"
+    );
+
+    let mut galois_violations = 0usize;
+    let mut max_rendered_chars = 0usize;
+    let mut stale_merge_ready_count = 0usize;
+    let mut sentinel_leaks = 0usize;
+    let mut truncated_prefixes = 0usize;
+    let mut non_truncated_prefixes = 0usize;
+
+    let mut mem: Option<EggMind> = None;
+
+    for (idx0, ev) in events.iter().enumerate() {
+        let k = idx0 + 1;
+        match ev {
+            EggEvent::V4 {
+                inner: UnifiedEvent::Init { root_idea },
+            } => {
+                mem = Some(EggMind::new(root_idea.clone()));
+            }
+            other => {
+                mem.as_mut()
+                    .expect("Init must be first")
+                    .apply(other.clone())
+                    .unwrap_or_else(|e| panic!("apply failed at prefix k={k} (idx0={idx0}): {e}"));
+            }
+        }
+
+        // Enforces $DONE != $DEAD on every single prefix!
+        let snap = mem
+            .as_ref()
+            .unwrap()
+            .tick()
+            .unwrap_or_else(|e| panic!("tick failed at prefix k={k} (idx0={idx0}): {e}"));
+        let (rendered, rendered_mask) = snap.render_compact(1500);
+        let char_len = rendered.chars().count();
+        if char_len > max_rendered_chars {
+            max_rendered_chars = char_len;
+        }
+        assert!(
+            char_len <= 1500 && rendered.len() <= 1500,
+            "prefix k={k} exceeded 1500 chars: chars={char_len}, bytes={}",
+            rendered.len()
+        );
+        if rendered.contains("1000000000") {
+            sentinel_leaks += 1;
+        }
+        for (a, b) in &snap.merge_ready {
+            if snap.stale_artifacts.contains(a)
+                || snap.stale_artifacts.contains(b)
+                || snap.tainted_all.contains(a)
+                || snap.tainted_all.contains(b)
+            {
+                stale_merge_ready_count += 1;
+            }
+        }
+
+        if rendered.ends_with("…(truncated)") {
+            truncated_prefixes += 1;
+        } else {
+            non_truncated_prefixes += 1;
+        }
+
+        if (rendered_mask & snap.session_hazards) != snap.session_hazards {
+            galois_violations += 1;
+        }
+
+        // Event 121 (idx0 == 120): RetractArtifact("commit0_harness_r1")
+        // commit0_harness_r2 implements the exact same spec and must stay untainted & Proven!
+        if idx0 == 120 {
+            assert!(
+                snap.tainted_all.contains("commit0_harness_r1"),
+                "k=121: commit0_harness_r1 must be tainted after RetractArtifact"
+            );
+            assert!(
+                !snap.tainted_all.contains("commit0_harness_r2"),
+                "k=121: commit0_harness_r2 must NOT be tainted by same-spec revision retract: {:?}",
+                snap.tainted_all
+            );
+            assert_eq!(
+                snap.artifact_statuses.get("commit0_harness_r2"),
+                Some(&2),
+                "k=121: commit0_harness_r2 must remain Proven (status=2)"
+            );
+        }
+
+        // Final prefix k=342 (idx0 == 341)
+        if idx0 == 341 {
+            let m = mem.as_ref().unwrap();
+            // 1) RetractArtifact(commit0_harness_r1) no longer transitively taints downstream artifacts
+            assert_eq!(
+                snap.tainted_all.len(),
+                1,
+                "k=342: only commit0_harness_r1 should be in tainted_all (was 30 before v0.7.1), got: {:?}",
+                snap.tainted_all
+            );
+            assert!(snap.tainted_all.contains("commit0_harness_r1"));
+
+            // 2) Downstream spine/contender/final_pkg artifacts remain Proven instead of 1/36
+            let proven_count = snap
+                .artifact_statuses
+                .values()
+                .filter(|&&st| st == 2)
+                .count();
+            assert_eq!(
+                proven_count, 17,
+                "k=342: expected 17 Proven artifacts (was 1/36 before v0.7.1), got {proven_count}"
+            );
+            for expected_proven in [
+                "commit0_harness_r2",
+                "commit0_harness_r3",
+                "spine_m0_math_r1",
+                "spine_m1_autograd_r1",
+                "spine_m2_layout_r4",
+                "spine_m2_autograd_r4",
+                "spine_m4_layers_r3",
+                "cuda_ops_parity_r1",
+                "backend_numba_first_r1",
+                "backend_numpy_broadcast_views_r1",
+                "backend_pure_python_strides_r1",
+                "final_pkg_r1",
+            ] {
+                assert_eq!(
+                    snap.artifact_statuses.get(expected_proven),
+                    Some(&2),
+                    "k=342: expected {expected_proven} to be Proven (status=2)"
+                );
+            }
+
+            // 3) Non-breaking supersede rebinding prevents false stale cascade to downstream artifacts
+            assert_eq!(
+                snap.stale_artifacts.len(),
+                8,
+                "k=342: only the 8 directly superseded old revisions should be stale (was 29 before v0.7.1), got: {:?}",
+                snap.stale_artifacts
+            );
+            assert!(!snap.stale_artifacts.contains("final_pkg_r1"));
+            assert!(!snap.stale_artifacts.contains("backend_numba_first_r1"));
+
+            // 4) SetSla deduplicates per-metric bounds (12 unique metrics instead of 20 stacked intervals)
+            let unique_sla_metrics: BTreeSet<&str> =
+                m.base.slas.iter().map(|(metric, _, _)| metric.as_str()).collect();
+            assert_eq!(
+                m.base.slas.len(),
+                unique_sla_metrics.len(),
+                "k=342: base.slas must have 1 active SLA per metric (no stacked duplicates): {:?}",
+                m.base.slas
+            );
+            assert_eq!(
+                m.base.slas.len(),
+                12,
+                "k=342: expected 12 deduplicated per-metric SLAs (was 20 before v0.7.1), got {:?}",
+                m.base.slas
+            );
+            assert_eq!(
+                snap.perf_slas_achieved.len(),
+                12,
+                "k=342: expected 12 perf_slas_achieved rows (was 0 before v0.7.1), got {:?}",
+                snap.perf_slas_achieved
+            );
+            assert_eq!(
+                snap.unmet_slas.len(),
+                8,
+                "k=342: expected 8 deduplicated unmet SLAs (was 20 before v0.7.1), got {:?}",
+                snap.unmet_slas
+            );
+
+            eprintln!("[minitorch k=342 final snapshot]\n{rendered}");
+        }
+    }
+
+    eprintln!(
+        "\n=== minitorch_342 342-Prefix Replay Summary ===\n\
+         - Total prefixes tested       : {}\n\
+         - Galois soundness violations : {}\n\
+         - Stale merge_ready count     : {}\n\
+         - 1e9 sentinel leaks          : {}\n\
+         - Max rendered char length    : {} (budget 1500)\n\
+         - Truncated prefixes          : {}\n\
+         - Non-truncated prefixes      : {}",
+        events.len(),
+        galois_violations,
+        stale_merge_ready_count,
+        sentinel_leaks,
+        max_rendered_chars,
+        truncated_prefixes,
+        non_truncated_prefixes
+    );
+
+    assert_eq!(galois_violations, 0, "Galois soundness violations must be 0");
+    assert_eq!(stale_merge_ready_count, 0, "stale merge_ready count must be 0");
+    assert_eq!(sentinel_leaks, 0, "1e9 sentinel leaks must be 0");
+    assert!(
+        max_rendered_chars <= 1500,
+        "max rendered chars must be <= 1500"
     );
 }
