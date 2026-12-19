@@ -44,7 +44,7 @@ const ROLE_INVARIANTS = Object.freeze({
   builder: [
     '## egg-mind Active (Builder Invariants)',
     '- Call `egg_interfaces()` first to reuse proven upstream exports and signatures instead of re-deriving them.',
-    '- Implement ONE focused leaf spec in your worktree and run unit tests until green.',
+    '- Implement ONE focused leaf spec in your worktree and run unit tests until green (read untracked `.agents/reports/` via `$SUBZERO_PROJECT_ROOT/.agents/reports/`).',
     '- Register your artifact with `egg_submit(id=..., implements="spec:<leaf>", files=[...], exports=[{file, symbols, signature}])` — never call `egg_verify` (critic verifies independently).',
     '- Artifact IDs are immutable: on revisions, bump the ID (`<id>_r2`) and link with `egg_observe(action="supersede", old_art="<prev>", new_art="<new>")`.',
     '- Once `egg_submit` succeeds, stop immediately and report back concisely — never poll `egg_next_step`.',
@@ -53,7 +53,7 @@ const ROLE_INVARIANTS = Object.freeze({
   critic: [
     '## egg-mind Active (Critic Invariants)',
     '- Call `egg_interfaces()` and `egg_inspect()` first to inspect exported contracts, SLAs, prior rejections, and flaws instead of scraping `.egg-memory/`.',
-    '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone.',
+    '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone. On `kind="report"` audits, verify claims read-only (`<= 10` turns) — never build `/tmp` prototypes.',
     '- On test/benchmark harnesses (`kind="harness"`), verify all active SLA bounds are simultaneously satisfiable and pass `oracle_verified: true` with `oracle_evidence`.',
     '- For multi-seed stochastic benchmarks, use `egg_verify(action="eval_replicate")` with `replicate_key` / `run_id`.',
     '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`, then stop immediately and reply concisely — never poll `egg_next_step`.',
