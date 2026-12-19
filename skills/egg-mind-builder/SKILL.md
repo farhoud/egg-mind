@@ -37,4 +37,4 @@ Isolated git worktree implementer. Build and unit-test ONE focused leaf module (
 
 ## Output
 
-Reply concisely with artifact ID, commit SHA, exported symbols, and exact test commands/results.
+Once `egg_submit` succeeds, **stop immediately** — do not poll `egg_next_step` or attempt to pick up another task. Reply concisely with artifact ID, commit SHA, exported symbols, and exact test commands/results.

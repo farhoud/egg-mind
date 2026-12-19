@@ -366,7 +366,9 @@ export default function registerEggMemory(pi) {
 
           const failures = readJsonFile(failuresPath(root), {});
           const fk = String(event?.failureKind || '').toLowerCase();
-          const isTransient = fk === 'timeout' || fk === 'cancelled' || fk === 'aborted';
+          // Transient stalls/cancels release the lease without incrementing branch auto-cap counters;
+          // runaway trips (`max_turns`, `max_tokens`) and hard errors DO count toward `cap_on_fail`.
+          const isTransient = fk === 'timeout' || fk === 'idle_timeout' || fk === 'cancelled' || fk === 'aborted';
           let shouldUpdateFailures = false;
           if (workerId) {
             if (event?.status === 'completed') {

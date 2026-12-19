@@ -11,7 +11,7 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
 
 - **Strictly read-only on source code.** Never edit project source files and never call `egg_verify`.
 - **HARD Branch-Isolation Rule:** **NEVER** check out, diff, read, or run tests on sibling git branches, tags, worktrees, or comparison runs (e.g. `run-vanilla`, `solution`, other branches). Strictly inspect ONLY the current checked-out `HEAD` and workspace files!
-- **Inspect existing memory first.** Call `egg_interfaces()` and `egg_inspect()` (or `egg_next_step()`) as needed to align with active specs, proven contracts, and SLA bounds.
+- **Inspect existing memory first.** Call `egg_interfaces()` and `egg_inspect()` as needed to align with active specs, proven contracts, and SLA bounds. Do **not** call `egg_next_step` (coordinator-only).
 - **Write a concise report under `.agents/reports/<topic>.md`** covering observed facts, candidate architectures, concrete trade-offs, failure modes, and measurable hypotheses.
 - **Register the report with `egg_submit`** using `kind: "report"` and `topic` (**NEVER set `implements` on an exploration report**):
   ```jsonc
@@ -35,4 +35,4 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
   })
   ```
 - **Immutable artifact IDs:** On revision after critique, write the updated report, bump the ID (`_r2`), and link via `egg_observe({ action: "supersede", old_art: "rep_<topic>_r1", new_art: "rep_<topic>_r2" })`.
-- Reply concisely with the report path, artifact ID, and key recommendations.
+- Once `egg_submit` succeeds, stop immediately and reply concisely with the report path, artifact ID, and key recommendations. Do not poll global state or try to pick up additional topics.

@@ -46,4 +46,4 @@ Independent systems auditor and benchmark evaluator (`SUBZERO_AGENT_NAME=critic 
 
 ## Output
 
-Reply concisely with your verdict, artifact ID, commands executed, measured SLA intervals, or reproducible failure steps.
+Once your final `egg_verify` / `egg_observe` verdict is recorded, **stop immediately** — do not poll `egg_next_step` or wait for downstream tasks. Reply concisely with your verdict, artifact ID, commands executed, measured SLA intervals, or reproducible failure steps.

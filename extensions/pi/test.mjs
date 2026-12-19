@@ -238,7 +238,28 @@ async function testV4Compatibility() {
     const sAfterTimeout = await call(parentTools, parentCtx, 'egg_next_step');
     assert.match(sAfterTimeout, /design_choice__datalog_v1/, 'transient timeout must NOT cap contender');
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    // Subzero 0.2.0-preview.3: `idle_timeout` is also transient (releases lease, does NOT cap contender),
+    // whereas `max_turns` / `max_tokens` count as non-transient failures toward `cap_on_fail`.
+    await call(parentTools, parentCtx, 'egg_lease', {
+      action: 'assign',
+      worker_id: 'w_b2',
+      target: 'contender:design_choice:datalog_v1',
+    });
+    events.emit('subzero:turn-settled', {
+      version: 1,
+      sessionId: 'sess-1',
+      taskId: 'sz-b2-idle',
+      turn: 1,
+      agent: 'builder',
+      status: 'failed',
+      failureKind: 'idle_timeout',
+      meta: { worker_id: 'w_b2', cap_on_fail: 'true' },
+    });
+    await parentPi._flushEggSettles();
+    const sAfterIdleTimeout = await call(parentTools, parentCtx, 'egg_next_step');
+    assert.match(sAfterIdleTimeout, /design_choice__datalog_v1/, 'transient idle_timeout must NOT cap contender');
+
+    for (const [attempt, fk] of [[1, 'max_turns'], [2, 'max_tokens']]) {
       await call(parentTools, parentCtx, 'egg_lease', {
         action: 'assign',
         worker_id: 'w_b2',
@@ -251,13 +272,13 @@ async function testV4Compatibility() {
         turn: attempt,
         agent: 'builder',
         status: 'failed',
-        failureKind: 'error',
+        failureKind: fk,
         meta: { worker_id: 'w_b2', cap_on_fail: 'true' },
       });
       await parentPi._flushEggSettles();
     }
     const sAfter2Errors = await call(parentTools, parentCtx, 'egg_next_step');
-    assert.doesNotMatch(sAfter2Errors, /design_choice__datalog_v1"\)/, '2 non-transient errors should cap datalog_v1');
+    assert.doesNotMatch(sAfter2Errors, /design_choice__datalog_v1"\)/, '2 non-transient failures (max_turns + max_tokens) should cap datalog_v1');
 
     const sUncapped = await call(parentTools, parentCtx, 'egg_close', {
       action: 'uncap_branch',

@@ -57,10 +57,10 @@ hosts:
       egg-mind: /Users/farhoud/Workspace/egg-mind/extensions/pi/index.mjs
 ```
 
-Then assign role-separated tools and worker skills per agent in `.agents/subzero.yaml` (see [examples/project-subzero.yaml](./examples/project-subzero.yaml), with `require_agent: true`):
-- **`explorer`** (`egg-mind-explorer` skill): read-only research (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`)
-- **`builder`** (`egg-mind-builder` skill): isolated git worktree (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`, optional `egg_decompose`) — cannot self-verify
-- **`critic`** (`egg-mind-critic` skill): independent reviewer/evaluator (`egg_next_step`, `egg_interfaces`, `egg_inspect`, `egg_verify`, `egg_observe`)
+Then assign role-separated tools and worker skills per agent in `.agents/subzero.yaml` (see [examples/project-subzero.yaml](./examples/project-subzero.yaml), with `require_agent: true`; `egg_next_step` is coordinator-only so workers never poll global frontier state):
+- **`explorer`** (`egg-mind-explorer` skill): read-only research (`egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`)
+- **`builder`** (`egg-mind-builder` skill): isolated git worktree (`egg_interfaces`, `egg_inspect`, `egg_submit`, `egg_observe`, optional `egg_decompose`) — cannot self-verify
+- **`critic`** (`egg-mind-critic` skill): independent reviewer/evaluator (`egg_interfaces`, `egg_inspect`, `egg_verify`, `egg_observe`)
 
 ## Tools (13)
 

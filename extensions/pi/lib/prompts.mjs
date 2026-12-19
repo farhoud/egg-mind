@@ -38,6 +38,7 @@ const ROLE_INVARIANTS = Object.freeze({
     '- Use `egg_inspect()` and `egg_interfaces()` read-only instead of scraping `.egg-memory/` with bash/python.',
     '- Write a concise, evidence-backed report for your assigned `explore:<topic>` citing concrete files, interfaces, and constraints.',
     '- Submit your report via `egg_submit(id=..., kind="report", explore_topic="<topic>", content_sha="<report_path>")`; never call `egg_verify` on your own artifact.',
+    '- Once `egg_submit` succeeds, stop immediately and reply concisely — never poll `egg_next_step`.',
   ].join('\n'),
 
   builder: [
@@ -46,6 +47,7 @@ const ROLE_INVARIANTS = Object.freeze({
     '- Implement ONE focused leaf spec in your worktree and run unit tests until green.',
     '- Register your artifact with `egg_submit(id=..., implements="spec:<leaf>", files=[...], exports=[{file, symbols, signature}])` — never call `egg_verify` (critic verifies independently).',
     '- Artifact IDs are immutable: on revisions, bump the ID (`<id>_r2`) and link with `egg_observe(action="supersede", old_art="<prev>", new_art="<new>")`.',
+    '- Once `egg_submit` succeeds, stop immediately and report back concisely — never poll `egg_next_step`.',
   ].join('\n'),
 
   critic: [
@@ -54,13 +56,13 @@ const ROLE_INVARIANTS = Object.freeze({
     '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone.',
     '- On test/benchmark harnesses (`kind="harness"`), verify all active SLA bounds are simultaneously satisfiable and pass `oracle_verified: true` with `oracle_evidence`.',
     '- For multi-seed stochastic benchmarks, use `egg_verify(action="eval_replicate")` with `replicate_key` / `run_id`.',
-    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`.',
+    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`, then stop immediately and reply concisely — never poll `egg_next_step`.',
   ].join('\n'),
 
   worker: [
     '## egg-mind Active (Worker Invariants)',
     '- `.egg-memory` is active. Use `egg_interfaces()` and `egg_inspect()` read-only instead of scraping `.egg-memory/`.',
-    '- Stay within your assigned scope, submit immutable artifacts via `egg_submit(...)` (bump `<id>_r2` + `supersede` on revisions), and never self-verify with `egg_verify`.',
+    '- Stay within your assigned scope, submit immutable artifacts via `egg_submit(...)` (bump `<id>_r2` + `supersede` on revisions), never self-verify with `egg_verify`, and stop immediately after submitting — never poll `egg_next_step`.',
   ].join('\n'),
 });
 
