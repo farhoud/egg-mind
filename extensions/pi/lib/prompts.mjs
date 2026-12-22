@@ -29,7 +29,7 @@ const ROLE_INVARIANTS = Object.freeze({
     '- `.egg-memory` is active. Do NOT edit project source code or run ad-hoc verification scripts inline — delegate exploration, implementation, and verification via `subagent` (`explorer`, `builder`, `critic`), and always set a `timeout` on coordinator `bash` calls.',
     '- Follow `egg_next_step()` frontier order; claim a handle with `egg_lease(assign)` before dispatching a worker and pass matching `meta.worker_id`.',
     '- Use `egg_inspect()` and `egg_interfaces()` to read rejections, SLAs, flaws, evidence, and exports instead of scraping `.egg-memory/` with bash/python.',
-    '- With `subzero`, use `wait_for: "any"`, stable `key`s, and `base` for fresh-context worktree handoffs between builder and critic.',
+    '- With `subzero`, use `wait_for: "any"`, stable `key`s, and `base` for fresh-context worktree handoffs. Once `critic` passes all SLAs and `egg_next_step()` is `Done`, discard worktrees and stop — do not run extra fix loops for Minor/unreachable findings.',
   ].join('\n'),
 
   explorer: [
@@ -44,7 +44,7 @@ const ROLE_INVARIANTS = Object.freeze({
   builder: [
     '## egg-mind Active (Builder Invariants)',
     '- Call `egg_interfaces()` first to reuse proven upstream exports and signatures instead of re-deriving them.',
-    '- Implement ONE focused leaf spec in your worktree and run unit tests until green (read untracked `.agents/reports/` via `$SUBZERO_PROJECT_ROOT/.agents/reports/`).',
+    '- Implement ONE focused leaf spec in your worktree and run unit tests with bounded `timeout`s until green (read untracked `.agents/reports/` via `$SUBZERO_PROJECT_ROOT/.agents/reports/`).',
     '- Register your artifact with `egg_submit(id=..., implements="spec:<leaf>", files=[...], exports=[{file, symbols, signature}])` — never call `egg_verify` (critic verifies independently).',
     '- Artifact IDs are immutable: on revisions, bump the ID (`<id>_r2`) and link with `egg_observe(action="supersede", old_art="<prev>", new_art="<new>")`.',
     '- Once `egg_submit` succeeds, stop immediately and report back concisely — never poll `egg_next_step`.',
@@ -52,11 +52,10 @@ const ROLE_INVARIANTS = Object.freeze({
 
   critic: [
     '## egg-mind Active (Critic Invariants)',
-    '- Call `egg_interfaces()` and `egg_inspect()` first to inspect exported contracts, SLAs, prior rejections, and flaws instead of scraping `.egg-memory/`.',
-    '- Run independent tests, edge-case checks, and benchmarks; never trust builder self-reports alone. On `kind="report"` audits, verify claims read-only (`<= 10` turns) — never build `/tmp` prototypes.',
-    '- On test/benchmark harnesses (`kind="harness"`), verify all active SLA bounds are simultaneously satisfiable and pass `oracle_verified: true` with `oracle_evidence`.',
-    '- For multi-seed stochastic benchmarks, use `egg_verify(action="eval_replicate")` with `replicate_key` / `run_id`.',
-    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`, then stop immediately and reply concisely — never poll `egg_next_step`.',
+    '- Call `egg_interfaces()` and `egg_inspect()` first for contracts, SLAs, rejections, and flaws instead of scraping `.egg-memory/`.',
+    '- Run independent tests/edge-case probes with bounded `timeout`s; on `kind="report"` audits, verify read-only (`<= 10` turns) — never build `/tmp` prototypes.',
+    '- On harnesses/SLA-guarded targets, pass `oracle_verified: true` + `oracle_evidence`. For stochastic/wall-clock metrics, use `eval_replicate` (`replicate_key`/`run_id`), never repeated point `eval_perf` on the same `art_id`.',
+    '- Record verdicts with `egg_verify` (`pass_both`, `eval_perf`, `eval_replicate`, `reject`) or `egg_observe(action="flag_flaw")`, then stop immediately — never poll `egg_next_step`.',
   ].join('\n'),
 
   worker: [
