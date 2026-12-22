@@ -1,6 +1,7 @@
 /target
 /bin
 /dist-pi-package
+/dist-antigravity-plugin
 .egg-memory/
 node_modules/
 .DS_Store
