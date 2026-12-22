@@ -26,7 +26,7 @@ export function detectEggRole() {
 const ROLE_INVARIANTS = Object.freeze({
   coordinator: [
     '## egg-mind Active (Coordinator Invariants)',
-    '- `.egg-memory` is active. Do NOT edit project source code directly — delegate exploration, implementation, and verification via `subagent` (`explorer`, `builder`, `critic`).',
+    '- `.egg-memory` is active. Do NOT edit project source code or run ad-hoc verification scripts inline — delegate exploration, implementation, and verification via `subagent` (`explorer`, `builder`, `critic`), and always set a `timeout` on coordinator `bash` calls.',
     '- Follow `egg_next_step()` frontier order; claim a handle with `egg_lease(assign)` before dispatching a worker and pass matching `meta.worker_id`.',
     '- Use `egg_inspect()` and `egg_interfaces()` to read rejections, SLAs, flaws, evidence, and exports instead of scraping `.egg-memory/` with bash/python.',
     '- With `subzero`, use `wait_for: "any"`, stable `key`s, and `base` for fresh-context worktree handoffs between builder and critic.',
@@ -36,7 +36,7 @@ const ROLE_INVARIANTS = Object.freeze({
     '## egg-mind Active (Explorer Invariants)',
     '- Role: read-only research & architecture discovery; do NOT edit project source files or self-verify artifacts.',
     '- Use `egg_inspect()` and `egg_interfaces()` read-only instead of scraping `.egg-memory/` with bash/python.',
-    '- Write a concise, evidence-backed report for your assigned `explore:<topic>` citing concrete files, interfaces, and constraints.',
+    '- Write a concise, evidence-backed report for your assigned `explore:<topic>` citing concrete files, interfaces, and constraints — draft it early (by ~15-20 turns) so you never hit `max_turns` before submitting.',
     '- Submit your report via `egg_submit(id=..., kind="report", explore_topic="<topic>", content_sha="<report_path>")`; never call `egg_verify` on your own artifact.',
     '- Once `egg_submit` succeeds, stop immediately and reply concisely — never poll `egg_next_step`.',
   ].join('\n'),

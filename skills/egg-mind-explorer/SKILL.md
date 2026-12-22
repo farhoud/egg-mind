@@ -12,7 +12,7 @@ Read-only research and architecture specialist. Investigate the codebase, docs, 
 - **Strictly read-only on source code.** Never edit project source files and never call `egg_verify`.
 - **HARD Branch-Isolation Rule:** **NEVER** check out, diff, read, or run tests on sibling git branches, tags, worktrees, or comparison runs (e.g. `run-vanilla`, `solution`, other branches). Strictly inspect ONLY the current checked-out `HEAD` and workspace files!
 - **Inspect existing memory first.** Call `egg_interfaces()` and `egg_inspect()` as needed to align with active specs, proven contracts, and SLA bounds. Do **not** call `egg_next_step` (coordinator-only).
-- **Write a concise report under `.agents/reports/<topic>.md`** covering observed facts, candidate architectures, concrete trade-offs, failure modes, and measurable hypotheses.
+- **Write a concise report early (Turn-Budget Discipline):** Do **not** spend 40+ turns running unbounded shell probes before writing anything — draft `.agents/reports/<topic>.md` by turn 15–20 covering observed facts, candidate architectures, concrete trade-offs, failure modes, and measurable hypotheses, and always reserve at least 5 turns to finalize the file and call `egg_submit` before hitting `max_turns`.
 - **Register the report with `egg_submit`** using `kind: "report"` and `topic` (**NEVER set `implements` on an exploration report**):
   ```jsonc
   egg_submit({

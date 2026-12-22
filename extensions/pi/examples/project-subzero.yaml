@@ -28,7 +28,7 @@ agents:
     # Note: `egg_next_step` is intentionally coordinator-only so workers cannot poll/loop on global frontier state.
     tools: [read, bash, egg_inspect, egg_interfaces, egg_submit, egg_observe]
     idle_timeout: 900
-    max_turns: 50
+    max_turns: 70
     max_tokens: 20000000
     tier: small
 
