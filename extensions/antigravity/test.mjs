@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { reconcileSubzeroSettles } from '../pi/lib/settle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,7 +28,7 @@ const EXPECTED_TOOLS = [
   'egg_inspect',
 ];
 
-function startMcpClient({ script = MCP_SERVER, cwd = REPO_ROOT, env = {} } = {}) {
+function startMcpClient({ script = MCP_SERVER, cwd = REPO_ROOT, env = {}, roots = null } = {}) {
   const child = spawn(process.execPath, [script], {
     cwd,
     env: { ...process.env, ...env },
@@ -53,6 +53,18 @@ function startMcpClient({ script = MCP_SERVER, cwd = REPO_ROOT, env = {} } = {})
       stdoutBuf = stdoutBuf.slice(idx + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
+      if (msg.method === 'roots/list' && msg.id !== undefined) {
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              roots: (roots || []).map((r) => ({ uri: pathToFileURL(r).href, name: path.basename(r) })),
+            },
+          }) + '\n',
+        );
+        continue;
+      }
       if (msg.id !== undefined && pending.has(msg.id)) {
         const { resolve } = pending.get(msg.id);
         pending.delete(msg.id);
@@ -269,6 +281,29 @@ async function testCrossHostBlackboardAndAntiSelfVerify() {
       assert.match(nextRes.result.content[0].text, /AuthMod/);
     } finally {
       await remoteCoord.close();
+    }
+    // Regression: MCP client advertising capabilities.roots resolves workspace via roots/list
+    // even when the MCP server's own process.cwd() is a plugin directory outside the workspace.
+    const rootsWs = mkdtempSync(path.join(tmpdir(), 'egg-agy-roots-'));
+    try {
+      const rootsClient = startMcpClient({ cwd: decoyWs, roots: [rootsWs] });
+      try {
+        await rootsClient.request('initialize', {
+          protocolVersion: '2024-11-05',
+          capabilities: { roots: { listChanged: true } },
+        });
+        const initRes = await rootsClient.request('tools/call', {
+          name: 'egg_init',
+          arguments: { root_idea: 'roots_list_demo' },
+        });
+        assert.ok(!initRes.result.isError, initRes.result.content[0].text);
+        assert.ok(existsSync(path.join(rootsWs, '.egg-memory', 'state.jsonl')), 'state.jsonl must be written to MCP root');
+        assert.ok(!existsSync(path.join(decoyWs, '.egg-memory', 'state.jsonl')), 'plugin cwd must remain untouched');
+      } finally {
+        await rootsClient.close();
+      }
+    } finally {
+      rmSync(rootsWs, { recursive: true, force: true });
     }
   } finally {
     rmSync(ws, { recursive: true, force: true });

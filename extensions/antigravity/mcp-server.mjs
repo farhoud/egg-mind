@@ -4,6 +4,13 @@
  *
  * Exposes all 13 `egg_*` tools backed by `extensions/pi/lib/tools.mjs` with full
  * `SUBZERO_AGENT_NAME`, `SUBZERO_TASK_ID`, and `SUBZERO_PROJECT_ROOT` parity.
+ *
+ * Workspace root precedence:
+ *   1. `SUBZERO_PROJECT_ROOT` (tamper-proof child routing)
+ *   2. Per-call `params.project_root` (stripped before forwarding)
+ *   3. `EGG_PROJECT_ROOT`
+ *   4. Client-reported MCP `roots/list` (when client advertises `capabilities.roots`)
+ *   5. `process.cwd()` (stripping `/.agents/plugins/<name>` if launched from a workspace plugin dir)
  */
 
 import { StringDecoder } from 'node:string_decoder';
@@ -13,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { createEggTools } from '../pi/lib/tools.mjs';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const WORKSPACE_PLUGIN_SUFFIX_RE = /[\\/]\.agents[\\/]plugins[\\/][^\\/]+$/;
 
 function readVersion() {
   try {
@@ -23,11 +31,24 @@ function readVersion() {
   }
 }
 
+function fallbackCwd() {
+  const cwd = process.cwd();
+  if (WORKSPACE_PLUGIN_SUFFIX_RE.test(cwd)) {
+    return cwd.replace(WORKSPACE_PLUGIN_SUFFIX_RE, '') || cwd;
+  }
+  return cwd;
+}
+
 const SERVER_INFO = { name: 'egg-mind', version: readVersion() };
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
+let clientSupportsRoots = false;
+let cachedWorkspaceRoot; // undefined = unqueried, null = queried & empty, string = resolved path
+let nextServerReqId = 1;
+const pendingServerRequests = new Map();
+
 const tools = createEggTools({
-  getCwd: () => process.env.EGG_PROJECT_ROOT || process.cwd(),
+  getCwd: () => process.env.EGG_PROJECT_ROOT || cachedWorkspaceRoot || fallbackCwd(),
 });
 const toolMap = new Map(tools.map((t) => [t.name, t]));
 
@@ -64,6 +85,35 @@ function sendError(id, code, message, data) {
   send({ jsonrpc: '2.0', id, error: err });
 }
 
+function requestClientRoots() {
+  if (!clientSupportsRoots) return Promise.resolve(null);
+  const id = `egg-roots-${nextServerReqId++}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingServerRequests.delete(id);
+      resolve(null);
+    }, 3000);
+    pendingServerRequests.set(id, (resp) => {
+      clearTimeout(timer);
+      const roots = resp?.result?.roots;
+      if (Array.isArray(roots)) {
+        for (const r of roots) {
+          if (typeof r?.uri === 'string' && r.uri.startsWith('file://')) {
+            try {
+              resolve(fileURLToPath(r.uri));
+              return;
+            } catch {
+              /* ignore malformed URI */
+            }
+          }
+        }
+      }
+      resolve(null);
+    });
+    send({ jsonrpc: '2.0', id, method: 'roots/list' });
+  });
+}
+
 async function handleRequest(msg) {
   const hasId = msg && Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
   const id = hasId ? msg.id : null;
@@ -76,11 +126,16 @@ async function handleRequest(msg) {
 
   // Notifications carry no id and expect no response.
   if (!hasId || method.startsWith('notifications/')) {
+    if (method === 'notifications/roots/list_changed') {
+      cachedWorkspaceRoot = undefined;
+    }
     return;
   }
 
   try {
     if (method === 'initialize') {
+      clientSupportsRoots = Boolean(msg.params?.capabilities?.roots);
+      cachedWorkspaceRoot = undefined;
       const clientVersion =
         typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion.trim()
           ? msg.params.protocolVersion.trim()
@@ -127,6 +182,16 @@ async function handleRequest(msg) {
       }
       delete rawArgs.project_root;
 
+      if (
+        !process.env.SUBZERO_PROJECT_ROOT &&
+        !projectRoot &&
+        !process.env.EGG_PROJECT_ROOT &&
+        cachedWorkspaceRoot === undefined &&
+        clientSupportsRoots
+      ) {
+        cachedWorkspaceRoot = await requestClientRoots();
+      }
+
       const ctx = projectRoot ? { cwd: projectRoot } : undefined;
       const res = await tool.execute(rawArgs, ctx);
       const content = Array.isArray(res?.content)
@@ -148,18 +213,33 @@ const decoder = new StringDecoder('utf8');
 let buffer = '';
 let queue = Promise.resolve();
 
-function enqueueLine(line) {
+function handleLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch (err) {
+    queue = queue.then(() => sendError(null, -32700, `Parse error: ${err?.message ?? String(err)}`));
+    return;
+  }
+
+  // Deliver client responses to server-initiated requests (e.g. roots/list) immediately
+  // without waiting behind an in-flight tools/call in `queue`.
+  if (
+    msg &&
+    Object.prototype.hasOwnProperty.call(msg, 'id') &&
+    msg.method === undefined &&
+    pendingServerRequests.has(msg.id)
+  ) {
+    const resolve = pendingServerRequests.get(msg.id);
+    pendingServerRequests.delete(msg.id);
+    resolve(msg);
+    return;
+  }
+
   queue = queue
     .then(async () => {
-      let msg;
-      try {
-        msg = JSON.parse(trimmed);
-      } catch (err) {
-        sendError(null, -32700, `Parse error: ${err?.message ?? String(err)}`);
-        return;
-      }
       await handleRequest(msg);
     })
     .catch((err) => {
@@ -173,13 +253,13 @@ process.stdin.on('data', (chunk) => {
   while ((idx = buffer.indexOf('\n')) !== -1) {
     const line = buffer.slice(0, idx);
     buffer = buffer.slice(idx + 1);
-    enqueueLine(line);
+    handleLine(line);
   }
 });
 
 process.stdin.on('end', () => {
   buffer += decoder.end();
-  if (buffer.trim()) enqueueLine(buffer);
+  if (buffer.trim()) handleLine(buffer);
 });
 
 process.stdin.resume();
