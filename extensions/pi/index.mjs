@@ -1393,8 +1393,20 @@ export default function registerEggMemory(pi) {
           const definedSpecs = readDefinedSpecs(root);
           const specSig = definedSpecs.get(implementsLeaf);
           if (specSig) {
-            if (!dom) dom = parseTy(specSig.dom);
-            if (!cod) cod = parseTy(specSig.cod);
+            const expectedDom = parseTy(specSig.dom);
+            const expectedCod = parseTy(specSig.cod);
+            if (dom && JSON.stringify(dom) !== JSON.stringify(expectedDom)) {
+              throw new Error(
+                `egg_submit: dom mismatch for spec "${implementsLeaf}" — expected "${specSig.dom}" (spec signature "${specSig.dom} -> ${specSig.cod}"), got "${args.dom}". Omit dom/cod to auto-inherit the spec signature.`
+              );
+            }
+            if (cod && JSON.stringify(cod) !== JSON.stringify(expectedCod)) {
+              throw new Error(
+                `egg_submit: cod mismatch for spec "${implementsLeaf}" — expected "${specSig.cod}" (spec signature "${specSig.dom} -> ${specSig.cod}"), got "${args.cod}". Omit dom/cod to auto-inherit the spec signature.`
+              );
+            }
+            if (!dom) dom = expectedDom;
+            if (!cod) cod = expectedCod;
           }
         }
         const normalizedUses = (args.uses || []).map((u, idx) => {

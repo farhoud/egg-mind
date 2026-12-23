@@ -1560,7 +1560,7 @@ impl EggMind {
                         "direct self-cycle in decomposition: spec '{spec_name}' appears in its own body"
                     ));
                 }
-                // Check indirect cycles through existing decompositions
+                // Check indirect cycles through existing decompositions (excluding any prior entry for `spec_name` being replaced)
                 let mut stack: Vec<&str> = child_atoms;
                 let mut visited: HashSet<&str> = HashSet::new();
                 while let Some(cur) = stack.pop() {
@@ -1571,12 +1571,15 @@ impl EggMind {
                     }
                     if visited.insert(cur) {
                         for (lhs, rhs) in &self.decompositions {
-                            if lhs == cur {
+                            if lhs == cur && lhs != spec_name.as_str() {
                                 collect_spec_atoms(rhs, &mut stack);
                             }
                         }
                     }
                 }
+                // Replace any prior decomposition for `spec_name` (last-write-wins) so unioning two
+                // overlapping bodies for the same spec can never form an infinite e-class cycle.
+                self.decompositions.retain(|(lhs, _)| lhs != &spec_name);
                 self.decompositions.push((spec_name, body));
                 Ok(())
             }
@@ -2309,6 +2312,14 @@ impl EggMind {
         })
         .map_err(|e| format!("read stale: {e}"))?;
 
+        let superseded_old_arts: HashSet<&str> = self
+            .base
+            .supersedes
+            .iter()
+            .filter(|(_, new_a, _)| !self.retracted_artifacts.contains_key(new_a))
+            .map(|(old_a, _, _)| old_a.as_str())
+            .collect();
+
         eg.update(|mut fs| {
             for s in &wanted_slots {
                 if !bound_slots.contains(s) {
@@ -2321,6 +2332,9 @@ impl EggMind {
                 }
             }
             for (art_id, av) in &art_id_to_val {
+                if !superseded_old_arts.contains(art_id.as_str()) {
+                    assert_rel(&mut fs, "not-superseded", *av)?;
+                }
                 if !tainted_all.contains(art_id) {
                     assert_rel(&mut fs, "valid-artifact", *av)?;
                     if !stale_artifacts.contains(art_id) {
@@ -7441,6 +7455,155 @@ mod v71_tests {
             snap.unmet_slas,
             vec![("runtime_s".to_string(), 0.0, 50.0)],
             "unmet_slas must contain single deduplicated runtime_s [0..50]"
+        );
+    }
+
+    #[test]
+    fn v72_duplicate_decompose_spec_replaces_without_cycle_hang() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
+        reg_art(&mut mem, "ci_harness", "qa", None, None, None, vec![]);
+        for name in ["mt_tensor_ops", "simple_ops", "numba_ops", "cuda_ops"] {
+            mem.apply(
+                UnifiedEvent::DefineSpec {
+                    name: name.into(),
+                    dom: TyExpr::Unit,
+                    cod: schema("Artifact"),
+                }
+                .into(),
+            )
+            .unwrap();
+        }
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::refine(spec("mt_tensor_ops")),
+                support_art: "plan_art".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+        // First decomposition: And(simple_ops, numba_ops)
+        mem.apply(EggEvent::DecomposeSpec {
+            spec_name: "mt_tensor_ops".into(),
+            body: TermExpr::And(Box::new(spec("simple_ops")), Box::new(spec("numba_ops"))),
+        })
+        .unwrap();
+        // Second decomposition on the SAME spec containing the first body as a subterm —
+        // previously created `mt_tensor_ops == And(mt_tensor_ops, cuda_ops)` and hung forever!
+        mem.apply(EggEvent::DecomposeSpec {
+            spec_name: "mt_tensor_ops".into(),
+            body: TermExpr::And(
+                Box::new(TermExpr::And(
+                    Box::new(spec("simple_ops")),
+                    Box::new(spec("numba_ops")),
+                )),
+                Box::new(spec("cuda_ops")),
+            ),
+        })
+        .unwrap();
+        assert_eq!(mem.decompositions.len(), 1, "DecomposeSpec must replace prior entry");
+
+        // Prove all 3 leaves — previously triggered infinite e-class saturation at the 3rd leaf
+        for leaf in ["simple_ops", "numba_ops", "cuda_ops"] {
+            let aid = format!("{leaf}_r1");
+            reg_art(
+                &mut mem,
+                &aid,
+                "builder",
+                Some(TyExpr::Unit),
+                Some(schema("Artifact")),
+                Some(spec(leaf)),
+                vec![],
+            );
+            prove_art(&mut mem, &aid, "ci_harness");
+        }
+
+        let snap = mem.tick().unwrap();
+        assert_eq!(
+            snap.root_status,
+            RootStatus::Done,
+            "duplicate DecomposeSpec must terminate cleanly and reach Done, got: {:?}",
+            snap.root_status
+        );
+        assert_eq!(
+            snap.session_hazards, 0,
+            "expected 0 hazards, got {:#b}",
+            snap.session_hazards
+        );
+    }
+
+    #[test]
+    fn v72_superseding_sig_mismatch_artifact_clears_hazard() {
+        let mut mem = EggMind::new("root");
+        reg_art(&mut mem, "plan_art", "planner", None, None, None, vec![]);
+        reg_art(&mut mem, "ci_harness", "qa", None, None, None, vec![]);
+        mem.apply(
+            UnifiedEvent::DefineSpec {
+                name: "vm_integration".into(),
+                dom: TyExpr::Unit,
+                cod: schema("Artifact"),
+            }
+            .into(),
+        )
+        .unwrap();
+        mem.apply(
+            UnifiedEvent::AddRefinement {
+                htn_id: "root".into(),
+                plan_id: "p1".into(),
+                subgoal: UnifiedGoal::refine(spec("vm_integration")),
+                support_art: "plan_art".into(),
+            }
+            .into(),
+        )
+        .unwrap();
+
+        // Submit r1 with mismatched signature -> triggers sig-mismatch hazard
+        reg_art(
+            &mut mem,
+            "vm_integration_r1",
+            "builder",
+            Some(schema("Artifact")),
+            Some(schema("VerifiedVm")),
+            Some(spec("vm_integration")),
+            vec![],
+        );
+        let s0 = mem.tick().unwrap();
+        assert!(!s0.sig_mismatches.is_empty(), "active mismatched r1 must report sig-mismatch");
+
+        // Supersede r1 with matching r2 and prove r2 -> sig-mismatch clears cleanly!
+        reg_art(
+            &mut mem,
+            "vm_integration_r2",
+            "builder",
+            Some(TyExpr::Unit),
+            Some(schema("Artifact")),
+            Some(spec("vm_integration")),
+            vec![],
+        );
+        mem.apply(
+            UnifiedEvent::SupersedeArtifact {
+                old_art: "vm_integration_r1".into(),
+                new_art: "vm_integration_r2".into(),
+                breaking: false,
+            }
+            .into(),
+        )
+        .unwrap();
+        prove_art(&mut mem, "vm_integration_r2", "ci_harness");
+
+        let s1 = mem.tick().unwrap();
+        assert!(
+            s1.sig_mismatches.is_empty(),
+            "superseded r1 must not leave stale sig-mismatch: {:?}",
+            s1.sig_mismatches
+        );
+        assert_eq!(s1.root_status, RootStatus::Done);
+        assert_eq!(
+            s1.session_hazards, 0,
+            "expected 0 hazards after supersede, got {:#b}",
+            s1.session_hazards
         );
     }
 }

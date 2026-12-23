@@ -50,7 +50,7 @@ export function resolveEggBin() {
   return candidates[2];
 }
 
-export async function runEgg(root, args) {
+export async function runEgg(root, args, { timeoutMs = 60_000 } = {}) {
   const bin = resolveEggBin();
   if (!existsSync(bin)) {
     throw new Error(
@@ -61,9 +61,13 @@ export async function runEgg(root, args) {
     const { stdout, stderr } = await execFileAsync(bin, [statePath(root), ...args], {
       cwd: root,
       maxBuffer: 4 * 1024 * 1024,
+      timeout: timeoutMs,
     });
     return (stdout || stderr || 'ok').trim();
   } catch (err) {
+    if (err.killed && err.signal === 'SIGTERM') {
+      throw new Error(`egg_mind timed out after ${timeoutMs}ms (${args.join(' ')})`);
+    }
     const detail = (err.stderr || err.stdout || err.message || String(err)).trim();
     throw new Error(detail);
   }
@@ -73,8 +77,14 @@ export async function runNextStep(root, stepBudget) {
   if (Number.isFinite(stepBudget) && stepBudget > 0) {
     try {
       return await runEgg(root, ['next-step', String(Math.floor(stepBudget))]);
-    } catch {
-      return await runEgg(root, ['next-step']);
+    } catch (err) {
+      const msg = String(err?.message || '');
+      // Only fall back to bare `next-step` for legacy binaries that reject the numeric budget arg —
+      // never retry blindly on timeouts, OOM kills, or engine errors.
+      if (/usage|unknown|unexpected|too many arguments|invalid.*arg/i.test(msg)) {
+        return await runEgg(root, ['next-step']);
+      }
+      throw err;
     }
   }
   return await runEgg(root, ['next-step']);

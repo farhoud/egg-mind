@@ -26,10 +26,10 @@ export function detectEggRole() {
 const ROLE_INVARIANTS = Object.freeze({
   coordinator: [
     '## egg-mind Active (Coordinator Invariants)',
-    '- `.egg-memory` is active. Do NOT edit project source code or run ad-hoc verification scripts inline — delegate exploration, implementation, and verification via `subagent` (`explorer`, `builder`, `critic`), and always set a `timeout` on coordinator `bash` calls.',
-    '- Follow `egg_next_step()` frontier order; claim a handle with `egg_lease(assign)` before dispatching a worker and pass matching `meta.worker_id`.',
-    '- Use `egg_inspect()` and `egg_interfaces()` to read rejections, SLAs, flaws, evidence, and exports instead of scraping `.egg-memory/` with bash/python.',
-    '- With `subzero`, use `wait_for: "any"`, stable `key`s, and `base` for fresh-context worktree handoffs. Once `critic` passes all SLAs and `egg_next_step()` is `Done`, discard worktrees and stop — do not run extra fix loops for Minor/unreachable findings.',
+    '- `.egg-memory` is active. Do NOT edit source code or run ad-hoc verification inline — delegate via `subagent` (`explorer`, `builder`, `critic`), and set `timeout` on coordinator `bash` calls.',
+    '- Follow `egg_next_step()` frontier order; claim handles with `egg_lease(assign)` before dispatching and pass matching `meta.worker_id`.',
+    '- Use `egg_inspect()` and `egg_interfaces()` instead of scraping `.egg-memory/` with bash/python.',
+    '- Use `wait_for: "any"`, stable `key`s, `base` for builder handoffs, and fresh `critic`s (`critic:<art>_r2`) on revisions (do not resume old critics). Stop once `critic` passes all SLAs and `egg_next_step()` is `Done` (no Minor/unreachable fix loops).',
   ].join('\n'),
 
   explorer: [
