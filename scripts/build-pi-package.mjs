@@ -127,6 +127,8 @@ const jsFiles = [
   'extensions/pi/lib/state.mjs',
   'extensions/pi/lib/runner.mjs',
   'extensions/pi/lib/prompts.mjs',
+  'extensions/pi/lib/settle.mjs',
+  'extensions/pi/lib/tools.mjs',
   'scripts/ensure-bin.mjs',
 ];
 for (const rel of jsFiles) {
