@@ -224,6 +224,7 @@
 (relation valid-artifact (Artifact))
 (relation valid-facet (Artifact String))
 (relation not-stale (Artifact))
+(relation not-superseded (Artifact))
 (relation artifact-unverified (Artifact))
 (relation artifact-not-rejected (Artifact))
 (relation goal-unleased (Goal))
@@ -501,9 +502,9 @@
        (dep-impl spec name))
       :ruleset verify)
 
-(rule ((implements spec (ArtId name)) (= ds (dom spec)) (= di (dom (Impl name))) (!= ds di))
+(rule ((implements spec (ArtId name)) (not-superseded (ArtId name)) (= ds (dom spec)) (= di (dom (Impl name))) (!= ds di))
       ((sig-mismatch spec (Impl name))) :ruleset verify)
-(rule ((implements spec (ArtId name)) (= cs (cod spec)) (= ci (cod (Impl name))) (!= cs ci))
+(rule ((implements spec (ArtId name)) (not-superseded (ArtId name)) (= cs (cod spec)) (= ci (cod (Impl name))) (!= cs ci))
       ((sig-mismatch spec (Impl name))) :ruleset verify)
 
 (ruleset epistemic)

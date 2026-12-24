@@ -364,7 +364,12 @@ impl BaseState {
                 if !min_lo.is_finite() || !max_hi.is_finite() || min_lo > max_hi {
                     return Err(format!("invalid SLA bounds [{min_lo}, {max_hi}]"));
                 }
-                self.slas.push((metric, min_lo, max_hi));
+                if let Some(existing) = self.slas.iter_mut().find(|(m, _, _)| m == &metric) {
+                    existing.1 = min_lo;
+                    existing.2 = max_hi;
+                } else {
+                    self.slas.push((metric, min_lo, max_hi));
+                }
                 Ok(())
             }
             UnifiedEvent::RegisterArtifact { record } => {

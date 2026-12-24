@@ -1,5 +1,5 @@
 /**
- * egg-mind Pi Extension (`egg-mind-pi` v0.7.0)
+ * egg-mind Pi Extension (`egg-mind-pi` v0.7.1)
  *
  * Host-agnostic algebraic e-graph memory for Pi and `subzero` backed by native Rust `egg_mind` (egglog 3.0):
  *  - Atomic `append-batch` for multi-event tools (`egg_init`, `egg_plan_workflow`, `egg_submit`, `egg_verify`, `egg_add_contender`, `egg_decompose`, `egg_lease`).
@@ -366,7 +366,9 @@ export default function registerEggMemory(pi) {
 
           const failures = readJsonFile(failuresPath(root), {});
           const fk = String(event?.failureKind || '').toLowerCase();
-          const isTransient = fk === 'timeout' || fk === 'cancelled' || fk === 'aborted';
+          // Transient stalls/cancels release the lease without incrementing branch auto-cap counters;
+          // runaway trips (`max_turns`, `max_tokens`) and hard errors DO count toward `cap_on_fail`.
+          const isTransient = fk === 'timeout' || fk === 'idle_timeout' || fk === 'cancelled' || fk === 'aborted';
           let shouldUpdateFailures = false;
           if (workerId) {
             if (event?.status === 'completed') {
@@ -837,7 +839,9 @@ export default function registerEggMemory(pi) {
         const hasStages = Array.isArray(args.stages) && args.stages.length > 0;
         if (hasStages) {
           if (args.term && args.term.trim()) {
-            throw new Error('egg_add_contender: provide either "term" or "stages", not both');
+            throw new Error(
+              "egg_add_contender: Pass EITHER 'stages' (recommended for decomposed contenders) OR 'term' (monolithic), not both."
+            );
           }
           const definedSpecs = readDefinedSpecs(root);
           const built = validateAndBuildComposite({
@@ -1342,25 +1346,41 @@ export default function registerEggMemory(pi) {
             throw new Error('files must be an array of file path strings (e.g. ["src/foo.py"])');
           }
         }
+        const rawTopic =
+          typeof args.topic === 'string' && args.topic.trim()
+            ? args.topic
+            : typeof args.explore_topic === 'string' && args.explore_topic.trim()
+              ? args.explore_topic
+              : undefined;
+        const topic = rawTopic ? rawTopic.trim() : undefined;
+        const isExploreReport = args.kind === 'report' && Boolean(topic);
+        const submitNotes = [];
+
         let resolvedImplements = null;
         if (args.implements !== undefined && args.implements !== null) {
           const rawImpl = String(args.implements).trim();
           if (rawImpl) {
-            const handles = readJsonFile(handlesPath(root), {});
-            let matched;
-            if (
-              !rawImpl.startsWith('_') &&
-              Object.prototype.hasOwnProperty.call(handles, rawImpl) &&
-              typeof handles[rawImpl]?.implements === 'string' &&
-              handles[rawImpl].implements.trim()
-            ) {
-              matched = handles[rawImpl].implements.trim();
-            } else if (rawImpl.startsWith('leaf:')) {
-              matched = `spec:${stripSpecPrefix(rawImpl.slice('leaf:'.length), 'egg_submit.implements')}`;
+            if (isExploreReport) {
+              submitNotes.push(
+                `Note: exploration reports close Explore(${topic}) via TagExploreArtifact and do not bind to downstream 'implements' specs — omitted 'implements' to prevent [inactive-spec-submit].`
+              );
             } else {
-              matched = rawImpl;
+              const handles = readJsonFile(handlesPath(root), {});
+              let matched;
+              if (
+                !rawImpl.startsWith('_') &&
+                Object.prototype.hasOwnProperty.call(handles, rawImpl) &&
+                typeof handles[rawImpl]?.implements === 'string' &&
+                handles[rawImpl].implements.trim()
+              ) {
+                matched = handles[rawImpl].implements.trim();
+              } else if (rawImpl.startsWith('leaf:')) {
+                matched = `spec:${stripSpecPrefix(rawImpl.slice('leaf:'.length), 'egg_submit.implements')}`;
+              } else {
+                matched = rawImpl;
+              }
+              resolvedImplements = parseTermExpr(matched);
             }
-            resolvedImplements = parseTermExpr(matched);
           }
         }
         let dom = typeof args.dom === 'string' && args.dom.trim() ? parseTy(args.dom) : null;
@@ -1373,8 +1393,20 @@ export default function registerEggMemory(pi) {
           const definedSpecs = readDefinedSpecs(root);
           const specSig = definedSpecs.get(implementsLeaf);
           if (specSig) {
-            if (!dom) dom = parseTy(specSig.dom);
-            if (!cod) cod = parseTy(specSig.cod);
+            const expectedDom = parseTy(specSig.dom);
+            const expectedCod = parseTy(specSig.cod);
+            if (dom && JSON.stringify(dom) !== JSON.stringify(expectedDom)) {
+              throw new Error(
+                `egg_submit: dom mismatch for spec "${implementsLeaf}" — expected "${specSig.dom}" (spec signature "${specSig.dom} -> ${specSig.cod}"), got "${args.dom}". Omit dom/cod to auto-inherit the spec signature.`
+              );
+            }
+            if (cod && JSON.stringify(cod) !== JSON.stringify(expectedCod)) {
+              throw new Error(
+                `egg_submit: cod mismatch for spec "${implementsLeaf}" — expected "${specSig.cod}" (spec signature "${specSig.dom} -> ${specSig.cod}"), got "${args.cod}". Omit dom/cod to auto-inherit the spec signature.`
+              );
+            }
+            if (!dom) dom = expectedDom;
+            if (!cod) cod = expectedCod;
           }
         }
         const normalizedUses = (args.uses || []).map((u, idx) => {
@@ -1402,6 +1434,36 @@ export default function registerEggMemory(pi) {
           }
           throw new Error(`${lbl}: expected {parent, facet?} object or registered artifact ID string`);
         });
+
+        const autoSupersededParents = [];
+        const autoSupersededSet = new Set();
+        let filteredUses = normalizedUses;
+        if (resolvedImplements && normalizedUses.length > 0) {
+          const resolvedImplJson = JSON.stringify(resolvedImplements);
+          filteredUses = [];
+          for (const [parentId, facet] of normalizedUses) {
+            const parentMeta = readArtifactMeta(root, parentId);
+            const sameSpec =
+              parentMeta.found &&
+              parentId !== id &&
+              ((implementsLeaf && parentMeta.spec === implementsLeaf) ||
+                (parentMeta.implements && JSON.stringify(parentMeta.implements) === resolvedImplJson));
+            if (sameSpec) {
+              if (!autoSupersededSet.has(parentId)) {
+                autoSupersededSet.add(parentId);
+                autoSupersededParents.push(parentId);
+              }
+            } else {
+              filteredUses.push([parentId, facet]);
+            }
+          }
+          if (autoSupersededParents.length > 0) {
+            submitNotes.push(
+              `Note: stripped same-spec parent(s) [${autoSupersededParents.join(', ')}] from runtime 'uses' and linked via non-breaking supersede instead of runtime 'uses'.`
+            );
+          }
+        }
+
         const record = {
           id,
           author,
@@ -1409,7 +1471,7 @@ export default function registerEggMemory(pi) {
           dom,
           cod,
           implements: resolvedImplements,
-          uses: normalizedUses,
+          uses: filteredUses,
           perf_metrics: (args.perf_metrics || []).map((m, idx) => [
             validateMetricName(m?.metric, `egg_submit.perf_metrics[${idx}]`),
             Number(m.lo),
@@ -1419,13 +1481,15 @@ export default function registerEggMemory(pi) {
 
         const batch = [{ event: 'RegisterArtifact', record }];
 
-        const rawTopic =
-          typeof args.topic === 'string' && args.topic.trim()
-            ? args.topic
-            : typeof args.explore_topic === 'string' && args.explore_topic.trim()
-              ? args.explore_topic
-              : undefined;
-        const topic = rawTopic ? rawTopic.trim() : undefined;
+        for (const parentId of autoSupersededParents) {
+          batch.push({
+            event: 'SupersedeArtifact',
+            old_art: parentId,
+            new_art: id,
+            breaking: false,
+          });
+        }
+
         if (topic) {
           batch.push({ event: 'TagExploreArtifact', art_id: id, topic });
         }
@@ -1437,10 +1501,20 @@ export default function registerEggMemory(pi) {
         const specNameForInterfaces = explicitSpecName || implementsLeaf || id;
 
         const normalizedExports = [];
-        if (Array.isArray(args.exports) && args.exports.length > 0) {
+        if (args.exports !== undefined && args.exports !== null) {
+          if (!Array.isArray(args.exports)) {
+            throw new Error(
+              'egg_submit.exports: exports must be an array of { file, symbols, signature? } objects, e.g. [{ file: "src/ops.py", symbols: ["mul", "add"] }]'
+            );
+          }
           for (let i = 0; i < args.exports.length; i++) {
             const ex = args.exports[i];
             const lbl = `egg_submit.exports[${i}]`;
+            if (!ex || typeof ex !== 'object' || Array.isArray(ex)) {
+              throw new Error(
+                `${lbl}: exports must be an array of { file, symbols, signature? } objects, e.g. [{ file: "src/ops.py", symbols: ["mul", "add"] }] (got ${typeof ex === 'string' ? JSON.stringify(ex) : typeof ex})`
+              );
+            }
             const file = reqStr(ex, 'file', lbl);
             const rawSyms = Array.isArray(ex?.symbols)
               ? ex.symbols
@@ -1493,22 +1567,34 @@ export default function registerEggMemory(pi) {
           writeJsonFile(harnessesPath(root), harnesses);
         }
 
-        if (normalizedExports.length > 0) {
+        if (autoSupersededParents.length > 0 || normalizedExports.length > 0) {
           const interfaces = readJsonFile(interfacesPath(root), {});
-          interfaces[id] = {
-            art_id: id,
-            spec_name: specNameForInterfaces,
-            implements: implementsLeaf ?? null,
-            author,
-            proven: false,
-            entries: normalizedExports,
-          };
-          writeJsonFile(interfacesPath(root), interfaces);
+          let ifaceChanged = false;
+          for (const oldArt of autoSupersededParents) {
+            if (oldArt in interfaces) {
+              delete interfaces[oldArt];
+              ifaceChanged = true;
+            }
+          }
+          if (normalizedExports.length > 0) {
+            interfaces[id] = {
+              art_id: id,
+              spec_name: specNameForInterfaces,
+              implements: implementsLeaf ?? null,
+              author,
+              proven: false,
+              entries: normalizedExports,
+            };
+            ifaceChanged = true;
+          }
+          if (ifaceChanged) {
+            writeJsonFile(interfacesPath(root), interfaces);
+          }
         }
 
         const snap = await nextStepWithHandles(root);
-        const banners = [];
-        if (!resolvedImplements && (args.dom || args.cod) && /^- (?:leaves|integrate)\s*:/m.test(snap)) {
+        const banners = [...submitNotes];
+        if (!resolvedImplements && !isExploreReport && (args.dom || args.cod) && /^- (?:leaves|integrate)\s*:/m.test(snap)) {
           banners.push(
             `⚠️ Registered \`${id}\` with implements=null while leaves/integrate are open. If this implements a leaf or contender integration, re-submit or register with implements: "spec:<name>" so RequireTerm/RefineTerm can advance.`
           );
