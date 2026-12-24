@@ -1,6 +1,6 @@
-# Empirical Forensics & Design Evolution
+# Empirical forensics and design evolution
 
-Every algebraic plane in Egg Mind exists because a real multi-agent dogfood run hit a concrete failure mode that prompting alone could not fix. This document traces the empirical evolution from v4 through v6 and summarizes the 235-prefix replay benchmark that validated v6.
+Every algebraic plane in Loopy exists because a multi-agent dogfood run hit a concrete failure mode that prompting alone did not fix. This document traces that evolution from v4 through v6 and summarizes the 235-prefix replay benchmark that validated v6.
 
 ```mermaid
 flowchart LR
@@ -86,6 +86,6 @@ To prove v6 eliminates the real-world `q-fleet-egg` failure modes without synthe
 | **Augmentation A: `SupersedePlan("plan_1" -> "fix_v2")` at `0..=186`** | Cycle-1 leaves and multi-KB `revise` ghosts lingered forever | **`0` Cycle-1 leaves, `0` Cycle-1 `revise` ghosts**; frontier cleanly shows only the 3 Cycle-2 `explore` topics |
 | **Augmentation B: `RetractArtifact("art_cycle2_design")` at `0..=212`** | Permanent un-clearable `[sig-mismatch]` (Hazard Bit 2 = `4`) | **`0` `sig_mismatches`**, Hazard Bit 2 cleared to `0`, downstream dependents safely tainted |
 
-### Key Design Takeaway
+### Key design takeaway
 
-Multi-agent swarms rarely fail because individual coding workers crash — in `q-fleet-egg`, `29/29` worker sessions completed with **zero crashes and zero internal compactions**. Swarms fail at the **coordination and memory boundary**: silent state transitions, unbounded feedback starving the frontier, stale handles outliving cycle pivots, and coordinator compaction amnesia. By encoding those boundaries into a stratified e-graph with budgeted Galois-sound compression and zero-token lifecycle hooks, Egg Mind keeps both the coordinator and every worktree worker aligned on the exact ground truth in `< 1,500` characters.
+Multi-agent swarms rarely fail because individual coding workers crash: in `q-fleet-egg`, `29/29` worker sessions completed with zero crashes and zero internal compactions. Swarms fail at the coordination and memory boundary through silent state transitions, unbounded feedback starving the frontier, stale handles outliving cycle pivots, and coordinator compaction amnesia. By encoding those boundaries into a stratified e-graph with budgeted Galois-sound compression and zero-token lifecycle hooks, Loopy keeps the coordinator and every worktree worker aligned on the same ground truth in `< 1,500` characters.

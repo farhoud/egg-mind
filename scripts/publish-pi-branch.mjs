@@ -61,18 +61,18 @@ try {
   execFileSync('git', ['-C', tmpDir, 'add', '-A'], { stdio: 'inherit' });
   const diffStatus = execFileSync('git', ['-C', tmpDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim();
   if (!diffStatus) {
-    console.log(`[egg-mind] Branch \`${BRANCH}\` is already up to date with v${pkg.version} (${mainSha}).`);
+    console.log(`[loopy] Branch \`${BRANCH}\` is already up to date with v${pkg.version} (${mainSha}).`);
   } else {
-    const msg = `release(pi): egg-mind v${pkg.version} (from main@${mainSha})`;
+    const msg = `release(pi): loopy v${pkg.version} (from main@${mainSha})`;
     execFileSync('git', ['-C', tmpDir, 'commit', '-m', msg], { stdio: 'inherit' });
-    console.log(`[egg-mind] Updated branch \`${BRANCH}\`: ${msg}`);
+    console.log(`[loopy] Updated branch \`${BRANCH}\`: ${msg}`);
   }
 
   if (shouldPush) {
     execFileSync('git', ['-C', ROOT, 'push', 'origin', BRANCH], { stdio: 'inherit' });
-    console.log(`[egg-mind] Pushed \`origin/${BRANCH}\`. Install via: pi install git:github.com/farhoud/egg-mind@${BRANCH}`);
+    console.log(`[loopy] Pushed \`origin/${BRANCH}\`. Install via: pi install git:github.com/qoherent/loopy@${BRANCH}`);
   } else {
-    console.log(`[egg-mind] Local branch \`${BRANCH}\` ready. Push with: git push origin ${BRANCH}`);
+    console.log(`[loopy] Local branch \`${BRANCH}\` ready. Push with: git push origin ${BRANCH}`);
   }
 } finally {
   try {

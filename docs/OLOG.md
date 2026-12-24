@@ -1,6 +1,6 @@
-# The Egg Mind v0.7.0 Olog (Ontology + Algebra)
+# The Loopy v0.7.0 olog (ontology and algebra)
 
-> **What this document is:** The formal and engineering specification of the **Egg Mind (v0.7.0)** working-memory calculus — implemented in Rust + `egglog 3.0.0` across the single unified kernel [`kernel/egg_mind.egg`](../kernel/egg_mind.egg) and [`src/engine.rs`](../src/engine.rs) (`EggMind`, `EggEvent`, `EggSnapshot`).
+> **What this document is:** The formal specification of the **Loopy (v0.7.0)** working-memory calculus, implemented in Rust and `egglog 3.0.0` across [`kernel/egg_mind.egg`](../kernel/egg_mind.egg) and [`src/engine.rs`](../src/engine.rs) (`EggMind`, `EggEvent`, `EggSnapshot`). Loopy was previously named Egg Mind; Rust types and kernel filenames keep their original names.
 >
 > An **Olog** (*Ontology Log*) fuses two halves into one executable calculus:
 > 1. **Ontology** — the typed sorts (objects) and relations (arrows/facts) describing agents, artifacts, contracts, interfaces, worktrees, replicates, metric roles, compute pools, proofs, and goals.
@@ -201,7 +201,7 @@ erDiagram
 
 ### Plane 8 — Empirical Data-Science & Replicate Algebra (`v0.7.0`)
 
-Plane 8 extends Egg Mind's deterministic verification calculus with first-class algebraic primitives for stochastic ML/scientific experiments — preventing single-seed luck, proxy-metric gaming, GPU contention distortion, pseudo-replication, and false failures on valid negative results:
+Plane 8 extends Loopy's deterministic verification calculus for stochastic ML and scientific experiments to prevent single-seed luck, proxy-metric gaming, GPU contention distortion, pseudo-replication, and false failures on valid negative results:
 
 - **Replicate Envelope Union vs. Deterministic Intersection (`RecordReplicateEval`, `Pred::MinSeeds`, `Pred::MaxSpread`):**
   - Deterministic `RecordEvalPerf` merges repeated observations of the same deterministic benchmark by **interval intersection** (`lo = max`, `hi = min`) so conflicting claims raise `perf-contradicted`.
@@ -211,7 +211,7 @@ Plane 8 extends Egg Mind's deterministic verification calculus with first-class 
   - `DeclareMetric { metric, role: Gold | Proxy | Diagnostic, noise_floor, min_sweep_points }` classifies every metric explicitly:
     - **`Gold`**: canonical decision metric allowed in `OpenBestOf` choice settlement.
     - **`Proxy` / `Diagnostic`**: fast monitors (e.g., kNN probe, train loss, auxiliary diagnostics) that must **never** decide winners. Targeting a `Proxy` or `Diagnostic` metric in `OpenBestOf` emits a hard `[proxy-choice-metric]` `proto-error` (Hazard Bit 4).
-  - **`noise_floor` warnings:** When contender scores or margins between competing approaches fall within the declared empirical `noise_floor` (or sweep cardinality falls below `min_sweep_points`), Egg Mind surfaces non-silenced noise-floor warnings so workers do not over-claim statistically indistinguishable lifts.
+  - **`noise_floor` warnings:** When contender scores or margins between competing approaches fall within the declared empirical `noise_floor` (or sweep cardinality falls below `min_sweep_points`), Loopy surfaces noise-floor warnings so workers do not over-claim statistically indistinguishable lifts.
 - **First-Class Valid Negative / Null Results (`UnifiedGoal::ResolveHyp`):**
   - Unlike `Gate(hyp, k)` (which reduces to `$DEAD` when a hypothesis is refuted), `ResolveHyp { hyp, min_tier }` reduces to **`$DONE`** as soon as the scoped hypothesis achieves sufficient uncontradicted evidence **either supporting OR refuting it** (or an explicit adjudication).
   - Scientifically valid negative findings (e.g., *"dataset shard is unlearnable"* or *"scaling is flat across 10x compute"*) therefore complete cleanly instead of deadlocking or pushing agents to p-hack positive results.

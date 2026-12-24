@@ -1,4 +1,4 @@
-# .agents/subzero.yaml (project-level swarm roles for egg-mind v0.7.1 + subzero v0.2.0-preview.3+)
+# .agents/subzero.yaml (project-level swarm roles for Loopy v0.7.1 + subzero v0.2.0-preview.3+)
 #
 # Strict role separation enforced by `require_agent: true`, `pi --tools`, and tamper-proof `SUBZERO_AGENT_NAME`:
 #   - explorer : read-only research, cannot verify or edit code
@@ -6,7 +6,7 @@
 #   - critic   : independent auditor & benchmark evaluator (`SUBZERO_AGENT_NAME=critic != builder`), enforces Oracle Feasibility Gate
 #
 # Skills paths below are resolved relative to `.agents/` (or use absolute paths).
-# Point each skill to your local `<egg-mind-repo>/skills/<skill-name>` folder.
+# Point each skill to your local `<loopy-repo>/skills/<skill-name>` folder (or run `/egg setup` in Pi).
 # Containment notes (subzero 0.2.0-preview.3+): `await.heartbeat`, `idle_timeout`, `max_turns`, and `max_tokens`
 # prevent runaway child loops while keeping sessions & worktrees intact. Omit them on older subzero builds.
 
@@ -16,13 +16,13 @@ await:
   heartbeat: 600
 
 skills:
-  egg-mind-explorer: ../../egg-mind/skills/egg-mind-explorer
-  egg-mind-builder: ../../egg-mind/skills/egg-mind-builder
-  egg-mind-critic: ../../egg-mind/skills/egg-mind-critic
+  egg-mind-explorer: ../../loopy/skills/egg-mind-explorer
+  egg-mind-builder: ../../loopy/skills/egg-mind-builder
+  egg-mind-critic: ../../loopy/skills/egg-mind-critic
 
 agents:
   explorer:
-    description: Read-only EDA and architecture researcher; writes reports and records hypotheses in egg-mind memory.
+    description: Read-only EDA and architecture researcher; writes reports and records hypotheses in Loopy memory.
     skills: [egg-mind-explorer]
     extensions: [egg-mind]
     # Note: `egg_next_step` is intentionally coordinator-only so workers cannot poll/loop on global frontier state.

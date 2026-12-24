@@ -83,40 +83,42 @@ writeFileSync(path.join(OUT, 'package.json'), JSON.stringify(deployPkg, null, 2)
 // 5. Write .gitignore (root-anchored so `src/bin/egg_mind.rs` is NEVER ignored!)
 writeFileSync(path.join(OUT, '.gitignore'), '/target/\n/bin/\n/node_modules/\n', 'utf8');
 
-// 6. Write crisp deployment README.md
-const deployReadme = `# egg-mind (Pi Deployment Package v${version})
+// 6. Write deployment README.md
+const deployReadme = `# Loopy (Pi deployment package v${version})
 
-Executable Olog working memory for **Pi** and **subzero** multi-agent swarms (Rust + \`egglog 3.0.0\`).
+Working-memory engine for Pi and Subzero multi-agent swarms (Rust + \`egglog 3.0.0\`).
 
-## Install in Pi (macOS & Linux)
+> **Naming note:** Loopy was previously named Egg Mind. The binary (\`egg_mind\`), Pi tools (\`egg_*\`), slash command (\`/egg\`), skill directories (\`skills/egg-mind-*\`), and state folder (\`.egg-memory/\`) keep those names for compatibility.
+
+## Install in Pi (macOS and Linux)
 
 \`\`\`sh
-pi install git:github.com/farhoud/egg-mind@pi
+pi install git:github.com/qoherent/loopy@pi
 \`\`\`
 
-On install, \`postinstall\` automatically builds the native \`egg_mind\` binary for your OS/CPU (\`bin/egg_mind-<platform>-<arch>\`) using Rust \`cargo\`.
+During installation, \`postinstall\` builds the native \`egg_mind\` binary for your OS and CPU (\`bin/egg_mind-<platform>-<arch>\`) using Rust \`cargo\`.
 
-> **Prerequisites:** Node.js >= 20 and Rust \`cargo\` (https://rustup.rs). If Rust was not installed yet during \`pi install\`, install Rust and run \`npm run build:bin\` inside the installed package folder, or set \`EGG_MIND_BIN=/path/to/egg_mind\`.
+> **Prerequisites:** Node.js >= 20 and Rust \`cargo\` (https://rustup.rs). If Rust was installed after \`pi install\`, run \`npm run build:bin\` inside the installed package folder, or set \`EGG_MIND_BIN=/path/to/egg_mind\`.
 
-## Quick Start Inside Pi
+## Quick start inside Pi
 
-1. **Print exact \`subzero.yaml\` wiring for this machine:**
+1. **Print exact \`subzero.yaml\` paths for this machine:**
    \`/egg setup\`
-2. **Design a task (Developer or Data Science):**
+2. **Scope a task (software engineering or data science):**
    \`/egg seed\` (or \`/egg seed check docs/requirements.md\`)
-3. **Launch the autonomous coordinator in a fresh context:**
+3. **Start the coordinator in a fresh context:**
    \`/new\` then \`/egg start\`
-4. **Inspect working memory at zero tokens anytime:**
+4. **Inspect working memory at zero tokens:**
    \`/egg\` (or \`/egg help\`)
 
-## Included Skills
+## Included skills
 
 - **Registered in Pi automatically (parent session):** \`egg-mind-seed\`, \`egg-mind-coordinator\`
 - **Bundled under \`skills/\` for \`subzero.yaml\` workers:** \`egg-mind-explorer\`, \`egg-mind-builder\`, \`egg-mind-critic\`
 
-## Full Usage Guide
+## Full usage guide
 
-See [\`docs/USAGE.md\`](./docs/USAGE.md) for complete setup, Developer & Data Science recipes, snapshot decoding, and troubleshooting.
+See [\`docs/USAGE.md\`](./docs/USAGE.md) for step-by-step setup, software engineering and ML workflows, snapshot decoding, and troubleshooting.
 `;
 writeFileSync(path.join(OUT, 'README.md'), deployReadme, 'utf8');
 
@@ -142,4 +144,4 @@ for (const skill of ['egg-mind-seed', 'egg-mind-coordinator', 'egg-mind-explorer
   }
 }
 
-console.log(`[egg-mind] Built dist-pi-package/ (v${version}) cleanly.`);
+console.log(`[loopy] Built dist-pi-package/ (v${version}).`);

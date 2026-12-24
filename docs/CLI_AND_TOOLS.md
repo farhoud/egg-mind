@@ -1,6 +1,8 @@
-# Egg Mind CLI & Pi Tools Reference
+# Loopy CLI and Pi tools reference
 
-This guide covers every subcommand of the native Rust `egg_mind` CLI, every Pi tool registered by [`extensions/pi/index.mjs`](../extensions/pi/index.mjs), the `/egg` slash command, and an end-to-end swarm workflow cheat sheet.
+This reference covers every subcommand of the native Rust `egg_mind` CLI, all 13 Pi tools registered by [`extensions/pi/index.mjs`](../extensions/pi/index.mjs), the `/egg` slash command, and an end-to-end swarm workflow cheat sheet.
+
+> **Naming note:** Loopy was previously named Egg Mind. CLI, tool, slash command, and directory names (`egg_mind`, `egg_*`, `/egg`, `.egg-memory/`) keep their original identifiers for compatibility.
 
 ---
 
@@ -165,12 +167,13 @@ Every mutating tool validates inputs before invoking `egg_mind` and returns a no
 - **Parameters:** `section?: "all" | "rejections" | "slas" | "flaws" | "evidence" | "artifacts"` (default `"all"`), `art_id?`, `spec?`, `max_chars?` (default `3500`).
 - **When to use:** Whenever auditing prior rejections, multi-seed replicate spreads, `effective_n` sample sizes, or artifact lineage — never scrape `.egg-memory/` raw files via shell/python.
 
-### Slash Command: `/egg`
+### Slash command: `/egg`
 
-Zero-token user inspection, seed discovery, and lifecycle command in Pi (verified by 10 self-contained Pi test suites in `extensions/pi/test.mjs`):
+Zero-token user inspection, seed discovery, and lifecycle command in Pi (verified by 11 Pi test suites in `extensions/pi/test.mjs`):
 - `/egg` or `/egg status` — displays the current `nextStepWithHandles(1500)` snapshot.
+- `/egg setup` — checks the native `egg_mind` binary and prints exact `subzero.yaml` paths for your machine.
 - `/egg seed [idea/paths]` — launches interactive `/skill:egg-mind-seed` discovery, writing `.agents/egg-mind/seed.md` and `.agents/egg-mind/kickoff.md` without touching `README.md`.
-- `/egg start [kickoff.md]` — launches the coordinator directly from `.agents/egg-mind/kickoff.md` (or a custom path) with zero copy-paste.
+- `/egg start [kickoff.md]` — launches the coordinator directly from `.agents/egg-mind/kickoff.md` (or a custom path).
 - `/egg help` — prints the `/egg` command usage summary.
 - `/egg init <idea>` — clears sidecars and initializes a fresh `.egg-memory/state.jsonl`.
 - `/egg reset` — removes `.egg-memory/state.jsonl` and all sidecars.

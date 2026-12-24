@@ -1,17 +1,19 @@
-# Egg Mind Architecture
+# Loopy architecture
 
-Egg Mind separates formal algebraic state inference from LLM agent ergonomics and multi-worktree execution across three cleanly decoupled layers.
+Loopy separates algebraic state inference, Pi tool hooks, and multi-worktree execution into three layers.
+
+> **Naming note:** Loopy was previously named Egg Mind. Internal file, binary, tool, and state-directory names (`egg_mind`, `egg_*`, `kernel/egg_mind.egg`, `.egg-memory/`) keep their original identifiers.
 
 ```mermaid
 flowchart TB
     subgraph L3["Layer 3: Multi-Agent Swarm Topology (Subzero / Worktrees)"]
         Coord["Coordinator Agent (Main Repo)"]
-        W1["Researcher / Builder Worktree 1 (SUBZERO_AGENT_NAME)"]
+        W1["Explorer / Builder Worktree 1 (SUBZERO_AGENT_NAME)"]
         W2["Builder / Critic Worktree 2 (SUBZERO_AGENT_NAME)"]
     end
 
     subgraph L2["Layer 2: Modular Pi Extension (extensions/pi/)"]
-        Idx["index.mjs (12 Tools, /egg, Compaction & Settle Hooks)"]
+        Idx["index.mjs (13 Tools, /egg, Compaction & Settle Hooks)"]
         DSL["lib/dsl.mjs (Term/Type/Goal Parsing & Staged Validation)"]
         State["lib/state.mjs (Sidecars: handles, leases, interfaces, harnesses, failures)"]
         Run["lib/runner.mjs (egg_mind Binary Runner & Atomic Batching)"]
@@ -24,7 +26,7 @@ flowchart TB
         CLI["src/bin/egg_mind.rs (CLI)"]
         Eng["src/engine.rs (EggMind, EggEvent, EggSnapshot, tick, CostModel, render_compact)"]
         Base["src/base.rs & src/types.rs (Shared Event/State Schema & DSL)"]
-        K["kernel/egg_mind.egg (Unified Planes 1-7 + 7b + 6c Kernel)"]
+        K["kernel/egg_mind.egg (Unified Planes 1-8 + 7b + 6c Kernel)"]
         Store["OS-Locked .egg-memory/state.jsonl (+ state.jsonl.lock)"]
         CLI --> Eng
         Eng --> Base
@@ -46,7 +48,7 @@ The engine compiles an append-only event log into an in-memory `egglog 3.0.0` e-
 
 ### File Responsibilities
 
-- **[`kernel/egg_mind.egg`](../kernel/egg_mind.egg):** Single unified v6 `egglog` kernel spanning Planes 1–7, Plane 7b Cycle Reachability & Inactive Detection (`plan_reach`, `inactive`), and Plane 6c Galois Hazards (`hazards`) — earned trust lattice (`0`/`1`/`2`), facet-scoped taint & staleness, functorial `:no-merge` typing, bounded categorical/refinement rewrites, interval epistemics, partial evaluation, HTN & `OpenBestOf` goal combinators, canonical leasing, static choreography & slot checks (`proto`, `proto_strat`), patch hunk commutation & sheaf gluing (`patch_sheaf`, `merge_strat`), conservative `(max, min)` K-semiring (`semiring`), compositional liquid interval SLAs (`liquid`), algebraic divide-and-conquer (`decompose`, `dc_frontier`), draft-inclusive `perf-sla-failed`, and the 6-bit `session-hazards` bitmask.
+- **[`kernel/egg_mind.egg`](../kernel/egg_mind.egg):** Unified `egglog` kernel spanning Planes 1–8, Plane 7b Cycle Reachability and Inactive Detection (`plan_reach`, `inactive`), and Plane 6c Galois Hazards (`hazards`). Implements earned trust (`0`/`1`/`2`), facet-scoped taint and staleness, functorial `:no-merge` typing, bounded refinement rewrites, interval epistemics, partial evaluation, HTN and `OpenBestOf` goal combinators, canonical leasing, static choreography and slot checks (`proto`, `proto_strat`), patch hunk commutation and sheaf gluing (`patch_sheaf`, `merge_strat`), conservative `(max, min)` K-semiring (`semiring`), compositional liquid interval SLAs (`liquid`), algebraic divide-and-conquer (`decompose`, `dc_frontier`), Plane-8 replicate envelopes and metric-role guards, draft-inclusive `perf-sla-failed`, and the 6-bit `session-hazards` bitmask.
 - **[`src/types.rs`](../src/types.rs) & [`src/base.rs`](../src/base.rs):** Shared domain enums (`CheckKind`, `Dir`, `Pred`, `RootStatus`), `TyExpr`, `TermExpr`, the Term DSL parser (`src/types.rs`), and the shared event/state schema & core goal/artifact structures (`src/base.rs`) — with zero redundant v4 runner.
 - **[`src/engine.rs`](../src/engine.rs):** Primary engine (`EggMind`, `EggEvent`, `EggSnapshot`, `InterfaceCard`), OS-locked atomic JSONL persistence, zero-string-escaping typed interning, stratified fixed-point orchestration against `kernel/egg_mind.egg`, `DecomposedAwareCostModel`, and budgeted `render_compact(max_chars)`.
 - **[`src/bin/egg_mind.rs`](../src/bin/egg_mind.rs):** Thin CLI entrypoint exposing all commands (`init`, `define-spec`, `decompose-spec`, `watch`, `set-sla`, `append`, `append-batch`, `next-step`, `interfaces`, `tick`, `schema`, `help`).
@@ -74,10 +76,11 @@ The Pi extension bridges LLM tool calls and lifecycle hooks to the Rust `egg_min
 
 ### Module Structure
 
-- **[`extensions/pi/index.mjs`](../extensions/pi/index.mjs):** Registers the 12 `egg_*` tools, the `/egg` slash command, and the Pi lifecycle hooks (`session_start`, `session_compact`, `before_agent_start`, and `subzero:turn-settled`).
-- **[`extensions/pi/lib/dsl.mjs`](../extensions/pi/lib/dsl.mjs):** Parses LLM-friendly Term DSL (`spec:a`, `compose(...)`, `and(...)`, `app(...)`), Type schemas (`Unit` / `Schema`), SLA predicates, and flat workflow/contender specs; validates `stages` + `shared_deps` type chaining before invoking Rust.
+- **[`extensions/pi/index.mjs`](../extensions/pi/index.mjs):** Registers the 13 `egg_*` tools, the `/egg` slash command, and the Pi lifecycle hooks (`session_start`, `session_compact`, `context`, `before_agent_start`, and `subzero:turn-settled`).
+- **[`extensions/pi/lib/dsl.mjs`](../extensions/pi/lib/dsl.mjs):** Parses Term DSL (`spec:a`, `compose(...)`, `and(...)`, `app(...)`), Type schemas (`Unit` / `Schema`), SLA predicates, and flat workflow/contender specs; validates `stages` + `shared_deps` type chaining before invoking Rust.
 - **[`extensions/pi/lib/state.mjs`](../extensions/pi/lib/state.mjs):** Manages `.egg-memory/` sidecars, active-cycle handle pruning, non-starving `nextStepWithHandles(1500)` budget splitting, Proven Interface Map formatting, leaf size advisories, and post-compaction state card assembly.
-- **[`extensions/pi/lib/runner.mjs`](../extensions/pi/lib/runner.mjs):** Resolves the `egg_mind` binary (`EGG_MIND_BIN` -> local packaged bin -> workspace release target) and runs CLI commands with structured error propagation.
+- **[`extensions/pi/lib/runner.mjs`](../extensions/pi/lib/runner.mjs):** Resolves the `egg_mind` binary (`EGG_MIND_BIN` -> packaged platform bin -> extension bin -> workspace release target) and runs CLI commands with a 60s timeout guard and structured error propagation.
+- **[`extensions/pi/lib/prompts.mjs`](../extensions/pi/lib/prompts.mjs):** Builds cache-stable role-specific invariant blocks (`coordinator`, `explorer`, `builder`, `critic`).
 
 ### Sidecar Files in `.egg-memory/`
 
@@ -110,9 +113,9 @@ The Pi extension bridges LLM tool calls and lifecycle hooks to the Rust `egg_min
 
 ---
 
-## Layer 3: Multi-Agent Swarm Topology
+## Layer 3: Multi-agent swarm topology
 
-Egg Mind turns a directory of isolated git worktrees into a single strongly-typed blackboard without shared mutable memory or coordinator polling loops.
+Loopy turns a set of isolated git worktrees into one typed blackboard without shared mutable memory or coordinator polling loops.
 
 ```mermaid
 sequenceDiagram
@@ -136,19 +139,20 @@ sequenceDiagram
 
 ### Environment Contract & Isolation Guarantees
 
-| Env Variable | Set By | Effect in Egg Mind |
+| Env Variable | Set By | Effect in Loopy |
 |---|---|---|
 | `SUBZERO_PROJECT_ROOT` | Subzero host | Points every worker worktree at the shared parent repo's `.egg-memory/` directory (falls back to `ctx.cwd`). |
-| `SUBZERO_AGENT_NAME` | Subzero host | **Tamper-proof identity.** Overrides `author` in `egg_submit` and `actor` in `egg_verify` (`pass_critic`, `pass_both`, `eval_perf`), making self-verification impossible even if an LLM tries to spoof another actor string. |
+| `SUBZERO_AGENT_NAME` | Subzero host | Tamper-proof identity. Overrides `author` in `egg_submit` and `actor` in `egg_verify` (`pass_critic`, `pass_both`, `eval_perf`, `eval_replicate`), preventing self-verification even if a worker passes another actor string. |
 | `SUBZERO_TASK_ID` | Subzero host | Identifies child workers: disables parent-only `subzero:turn-settled` subscription and post-compaction state card injection inside children, and defaults `content_sha` to `task:<id>`. |
 | `EGG_MIND_BIN` | User / launcher | Explicit path override for the `egg_mind` release binary. |
 | `EGG_DISABLE_COMPACT_CARD` | User (optional) | Set to `1` to disable automatic post-compaction state card injection. |
+| `EGG_DISABLE_PROMPT_INJECT` | User (optional) | Set to `1` to disable role-aware invariant prompt injection. |
 
-### Role-Isolated Toolsets
+### Role-isolated toolsets
 
-In a typical Subzero swarm configuration, each agent role only needs a minimal slice of Egg Mind tools:
+In a Subzero swarm configuration, each role receives only the Loopy tools it needs (`egg_next_step` is restricted to the coordinator so workers do not loop polling global frontier state):
 
-- **Coordinator:** `egg_init`, `egg_plan_workflow`, `egg_add_contender`, `egg_decompose`, `egg_plan`, `egg_lease`, `egg_close`, `egg_observe`, `egg_next_step`, `egg_interfaces`. Plans work, manages leases/cycles, delegates builds and reviews, and never solo-edits implementation leaves.
-- **Researcher / Explorer:** `egg_next_step`, `egg_interfaces`, `egg_submit` (with `topic` and `kind: "report"`). Produces reports tagged to `Explore(topic)` goals.
-- **Builder:** `egg_next_step`, `egg_interfaces`, `egg_submit` (with `implements`, `dom`, `cod`, `exports`, `kind: "impl"|"harness"`), `egg_verify` (`pass_mech` only). Builds isolated leaves against proven upstream interfaces.
-- **Critic / Evaluator:** `egg_next_step`, `egg_interfaces`, `egg_verify` (`pass_critic`, `pass_both`, `eval_perf`, `reject`, `oracle_verified`), `egg_observe` (`flag_flaw`, `observe_ext`, `record_evidence`). Independently audits, runs oracle feasibility checks on harnesses, scores contenders, or emits concise `<= 120`-char rejections (with full reports spilled to disk).
+- **Coordinator:** `egg_init`, `egg_plan_workflow`, `egg_add_contender`, `egg_decompose`, `egg_plan`, `egg_lease`, `egg_close`, `egg_observe`, `egg_next_step`, `egg_interfaces`, `egg_inspect`. Plans work, manages leases and cycles, delegates builds and reviews, and never solo-edits implementation leaves.
+- **Explorer:** `egg_interfaces`, `egg_inspect`, `egg_submit` (with `topic` and `kind: "report"`), `egg_observe`. Produces reports tagged to `Explore(topic)` goals.
+- **Builder:** `egg_interfaces`, `egg_inspect`, `egg_submit` (with `implements`, `exports`, `kind: "impl"|"harness"`), `egg_observe`, optional `egg_decompose`. Builds isolated leaves against proven upstream interfaces; cannot call `egg_verify`.
+- **Critic:** `egg_interfaces`, `egg_inspect`, `egg_verify` (`pass_critic`, `pass_both`, `eval_perf`, `eval_replicate`, `reject`, `oracle_verified`), `egg_observe` (`flag_flaw`, `observe_ext`, `record_evidence`). Independently audits, runs oracle feasibility checks on harnesses, scores contenders, or emits concise `<= 120`-char rejections (with full reports spilled to disk).
